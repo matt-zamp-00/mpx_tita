@@ -11,3 +11,4 @@ c_generated_code/
 *.egg*info/
 # Experiment outputs (curated copies live in the thesis repo)
 experiments/results/
+plots/

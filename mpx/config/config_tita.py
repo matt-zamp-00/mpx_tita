@@ -51,6 +51,15 @@ terminal_constraint_eps = None
 #                since its solve, so the WBC PD terms act on the deviation from the plan.
 wbc_reference = "measured"
 
+# Named controller variants for the --set option of the eval scripts and the viewer:
+# "--set preset=baseline" expands to the overrides below (later --set items still apply on top).
+PRESETS = {
+    "original": [],
+    "tuned":    ["terminal_stability=dcm", "W_mpc.w_stab=1e6", "dt_mpc=0.05"],
+    "baseline": ["mpc_solver=ip", "wbc_reference=plan", "terminal_stability=dcm_tail",
+                 "terminal_constraint_eps=0.005"],
+}
+
 dt_sim = 1.0 / simulation_frequency
 dt_wbc = 1.0 / whole_body_frequency
 mpc_period_steps = simulation_frequency / mpc_frequency

@@ -130,7 +130,17 @@ def apply_overrides(cfg, items):
     Values are parsed as Python literals (1e6, 24, [0, 0, 1e2]), else kept as strings (dcm)."""
     import ast
     applied = {}
-    for item in items or []:
+    expanded = []
+    for item in items or []:   # "preset=NAME" -> the overrides of cfg.PRESETS[NAME]
+        key, _, raw = item.partition("=")
+        if key == "preset":
+            if raw not in cfg.PRESETS:
+                raise KeyError(f"--set: unknown preset {raw}, choose from {sorted(cfg.PRESETS)}")
+            expanded += cfg.PRESETS[raw]
+            applied["preset"] = raw
+        else:
+            expanded.append(item)
+    for item in expanded:
         key, _, raw = item.partition("=")
         try:
             value = ast.literal_eval(raw)

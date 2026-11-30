@@ -174,7 +174,14 @@ if __name__ == "__main__":
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--scene", type=str, default="flat")
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE",
+                        help="config overrides as in the eval scripts, e.g. preset=baseline")
     args = parser.parse_args()
+    if args.set:
+        import sys, os
+        sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "experiments"))
+        from baseline_eval import apply_overrides
+        print("Config overrides:", apply_overrides(config, args.set))
     main(
         headless=args.headless,
         steps=args.steps,
