@@ -291,7 +291,13 @@ def reference_generator_dfcip_online(
     x0: jax.Array,
     cmd: jax.Array,
     rate0: jax.Array,
+    height_reference: str = "measured",
 ):
+    # height_reference: "measured" (original) = the CoM height reference starts each solve from the
+    # measured height and vertical velocity and returns to the command with a rate-limited P-law, so
+    # while the CoM sinks the reference sinks with it over the horizon; "command" = the setpoint
+    # itself, contact height + commanded height with zero vertical velocity, at every node after the
+    # first (the MPC plans the recovery). Branch `baseline`, 2026-11-30.
     z_contact_ref = 0.0
     vcz_ref = 0.0
 
@@ -377,6 +383,9 @@ def reference_generator_dfcip_online(
         ])
 
         z_next = z + vz_next * dt
+        if height_reference == "command":
+            z_next = x0[8] + z_com_ref
+            vz_next = jnp.zeros_like(vz_next)
         theta_next = theta + omega_next * dt
 
         x_ref_t = build_state(

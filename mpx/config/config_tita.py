@@ -50,6 +50,10 @@ terminal_constraint_eps = None
 #                the MPC feedforward acts (original); "plan" = the MPC plan at the time elapsed
 #                since its solve, so the WBC PD terms act on the deviation from the plan.
 wbc_reference = "measured"
+# height_reference: CoM height reference of the MPC. "measured" = restarts from the measured height
+# and vertical velocity at every solve (original; the reference sinks with the CoM); "command" =
+# contact height + commanded height, zero vertical velocity (mpc_utils.reference_generator_dfcip_online).
+height_reference = "measured"
 
 # Named controller variants for the --set option of the eval scripts and the viewer:
 # "--set preset=baseline" expands to the overrides below (later --set items still apply on top).
