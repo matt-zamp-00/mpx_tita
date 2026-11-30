@@ -61,7 +61,7 @@ PRESETS = {
     "original": [],
     "tuned":    ["terminal_stability=dcm", "W_mpc.w_stab=1e6", "dt_mpc=0.05"],
     "baseline": ["mpc_solver=ip", "wbc_reference=plan", "terminal_stability=dcm_tail",
-                 "terminal_constraint_eps=0.005"],
+                 "terminal_constraint_eps=0.005", "height_reference=command"],
 }
 
 dt_sim = 1.0 / simulation_frequency
