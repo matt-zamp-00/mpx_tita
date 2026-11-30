@@ -1,7 +1,7 @@
 """Perturbations of the simulated robot for the robustness study (Phase 2).
 
 Only the *simulated plant* is perturbed: the MPC + WBC keep their nominal model (config_tita /
-tita.xml). This creates the model mismatch the residual policy will have to compensate.
+tita.xml). This creates the model mismatch the controller has to be robust to.
 
 A Perturbation is applied in three places of an episode (baseline_eval.run_episode):
   1. apply_model(model)       -> perturbed copy of the MjModel (payload, motors, friction, damping)
@@ -118,7 +118,7 @@ SWEEP = {
     "push_force_n":   [0.0, 50.0, 100.0, 150.0],
 }
 
-# Domain randomization ranges (uniform), also the training ranges for the residual (Phase 5).
+# Domain randomization ranges (uniform) of the robustness benchmark.
 # "main": the realistic benchmark (payload 0-2 kg, decided 2026-11-25). Payload and pushes beyond it
 #         are evaluated separately as hard axes (HARD_AXES, one factor at a time).
 # "wide": the first Phase 2 study (payload 0-5 kg), dominated by payload; kept for reference.

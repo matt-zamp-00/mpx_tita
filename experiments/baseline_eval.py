@@ -1,11 +1,11 @@
-"""Headless benchmark of the TITA MPC + WBC baseline (Phase 1 of the residual-RL workflow).
+"""Headless benchmark of the TITA MPC + WBC baseline (Phase 1).
 
 Runs a fixed set of scripted command scenarios on each MuJoCo scene with the exact control loop
 of mpx/examples/mjx_tita.py (MPC at config.mpc_frequency, WBC at config.whole_body_frequency,
 physics at config.simulation_frequency) and writes one metrics row per (scene, scenario).
 
-The same scenarios and metrics are meant to be reused later to evaluate MPC + residual policy,
-so keep them fixed once the baseline numbers are in the thesis (add new ones instead of editing).
+The scenarios and metrics are reused unchanged to compare every controller variant, so keep them
+fixed once the numbers are in the thesis (add new ones instead of editing).
 
 Usage (from the mpx_tita root):
     pixi run python experiments/baseline_eval.py                       # all scenes, all scenarios
@@ -183,11 +183,9 @@ def nominal_estimate(nominal_model, nominal_data, data):  # See D-19 in docs/DEC
     return nominal_data
 
 
-def run_episode(mpc, model, scenario, pert=None, residual_fn=None, state="true"):
+def run_episode(mpc, model, scenario, pert=None, state="true"):
     """One episode; returns (metrics dict, trajectory dict). pert: perturbations.Perturbation of
     the simulated robot (None = nominal); the controller always keeps its nominal model.
-    residual_fn(t, x0, data, mpc_state) -> task-space residual (8,) or None, called at every WBC
-    step (see mpc_wrapper_dfcip.RESIDUAL_LAYOUT); None = the baseline.
     state: where the controller's state (CoM, CoM velocity, wheel poses) comes from:
       "true"    the simulator (data.subtree_com etc.): privileged, used in Phases 1-2;
       "nominal" the measured qpos/qvel through the nominal model (nominal_estimate), as on the
@@ -245,13 +243,11 @@ def run_episode(mpc, model, scenario, pert=None, residual_fn=None, state="true")
 
         if wbc_due:
             tic = time.perf_counter()
-            residual = residual_fn(t, x0, data, mpc_state) if residual_fn is not None else None
             mpc_state, tau, _, _, _, _ = mpc.whole_body_run(
                 mpc_state, x0,
                 jnp.asarray(data.qpos.copy())[None, :], jnp.asarray(data.qvel.copy())[None, :],
                 tita_state[6:9][None, :], tita_state[9:12][None, :],
                 tita_state[12:15][None, :], tita_state[15:18][None, :],
-                residual=None if residual is None else jnp.asarray(residual, dtype=jnp.float64)[None, :],
             )
             tau_np = np.asarray(tau[0])
             wbc_ms.append(1e3 * (time.perf_counter() - tic))

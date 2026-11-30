@@ -1,4 +1,4 @@
-"""Check of the nominal-model state estimate (Phase 3, step 2), without running the controller.
+"""Check of the nominal-model state estimate (as on the real robot), without running the controller.
 
   1. unperturbed plant: the estimate equals the simulator's truth exactly;
   2. perturbations that do not change the mass (strength, friction, damping): also exact;

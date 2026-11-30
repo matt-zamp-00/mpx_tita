@@ -1,4 +1,4 @@
-"""Robustness of the TITA MPC + WBC baseline under perturbations (Phase 2 of the residual-RL workflow).
+"""Robustness of the TITA MPC + WBC baseline under perturbations (Phase 2).
 
 Two modes, both with the scenarios and metrics of baseline_eval.py:
 
@@ -6,9 +6,8 @@ Two modes, both with the scenarios and metrics of baseline_eval.py:
           hurts the baseline and from which magnitude. Default: flat scene, so terrain does not
           mix in.
   random  every factor sampled at once (perturbations.RANDOM_RANGES) for N seeds. The
-          perturbation depends only on (seed, scenario), so every scene, and later the
-          MPC + residual controller, is evaluated on exactly the same perturbed cases (paired
-          comparison).
+          perturbation depends only on (seed, scenario), so every scene and every controller
+          variant is evaluated on exactly the same perturbed cases (paired comparison).
 
 Usage (from the mpx_tita root):
     pixi run python experiments/robustness_eval.py sweep                                # ~20 min

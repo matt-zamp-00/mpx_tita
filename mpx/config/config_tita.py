@@ -63,7 +63,7 @@ speed_reference = "measured"
 
 # Named controller variants for the --set option of the eval scripts and the viewer:
 # "--set preset=baseline" expands to the overrides below (later --set items still apply on top).
-# See D-16 (tuned), D-22..D-29 (baseline) and D-32 (which one the residual uses).
+# See D-16 (tuned) and D-22..D-29 (baseline).
 PRESETS = {
     "original": [],
     "tuned":    ["terminal_stability=dcm", "W_mpc.w_stab=1e6", "dt_mpc=0.05"],
