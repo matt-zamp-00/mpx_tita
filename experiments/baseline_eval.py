@@ -171,7 +171,7 @@ def rmse(x):
 STATE_SOURCES = ("true", "nominal")
 
 
-def nominal_estimate(nominal_model, nominal_data, data):
+def nominal_estimate(nominal_model, nominal_data, data):  # See D-19 in docs/DECISIONS.md
     """What the real robot can compute: the measured qpos/qvel through the *nominal* model
     (kinematics, CoM and CoM velocity), with no knowledge of payload or other perturbations.
     Fills nominal_data in place; pass it to _gather_raw_state instead of the simulator's data."""

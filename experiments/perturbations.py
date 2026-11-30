@@ -48,7 +48,7 @@ class Perturbation:
             # body_subtreemass is precomputed at compile time and used by mj_comPos/mj_subtreeVel
             # (subtree_com = sum(m_i x_i) / subtreemass): recompute it, else the simulator's CoM
             # is scaled by (M + payload) / M in world coordinates. Bug until 2026-11-25: Phase 2
-            # payload results fed the controller this wrong CoM (see thesis.md).
+            # payload results fed the controller this wrong CoM (see D-19).
             m.body_subtreemass[:] = m.body_mass
             for i in range(m.nbody - 1, 0, -1):
                 m.body_subtreemass[m.body_parentid[i]] += m.body_subtreemass[i]
@@ -122,6 +122,7 @@ SWEEP = {
 # "main": the realistic benchmark (payload 0-2 kg, decided 2026-11-25). Payload and pushes beyond it
 #         are evaluated separately as hard axes (HARD_AXES, one factor at a time).
 # "wide": the first Phase 2 study (payload 0-5 kg), dominated by payload; kept for reference.
+# See D-12 (perturbation design) and D-13 (ranges) in docs/DECISIONS.md (thesis repo).
 _COMMON_RANGES = {
     "strength_scale": (0.75, 1.0),
     "friction_scale": (0.4, 1.0),
