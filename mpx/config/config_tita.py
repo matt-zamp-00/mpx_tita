@@ -54,6 +54,10 @@ wbc_reference = "measured"
 # and vertical velocity at every solve (original; the reference sinks with the CoM); "command" =
 # contact height + commanded height, zero vertical velocity (mpc_utils.reference_generator_dfcip_online).
 height_reference = "measured"
+# speed_reference: forward-speed and yaw-rate references of the MPC. "measured" = start from the
+# measured v / omega at every solve (original; the reference follows a runaway); "command" = the
+# command profile only (second order, tau_v / tau_omega), continued between solves.
+speed_reference = "measured"
 
 # Named controller variants for the --set option of the eval scripts and the viewer:
 # "--set preset=baseline" expands to the overrides below (later --set items still apply on top).

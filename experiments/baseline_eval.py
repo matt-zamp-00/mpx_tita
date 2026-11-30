@@ -149,9 +149,12 @@ def apply_overrides(cfg, items):
         if key.startswith(("W_mpc.", "W_wbc.")):
             table, name = key.split(".", 1)
             for phase in getattr(cfg, table).values():
-                if name not in phase["weights"]:
+                if name in phase["weights"]:
+                    phase["weights"][name] = value
+                elif name in phase:            # phase-level entries, e.g. W_wbc.wheel_integral_max
+                    phase[name] = value
+                else:
                     raise KeyError(f"--set: {table} has no weight {name}")
-                phase["weights"][name] = value
         else:
             if not hasattr(cfg, key):
                 raise KeyError(f"--set: config has no attribute {key}")

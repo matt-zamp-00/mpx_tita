@@ -120,7 +120,8 @@ class BatchedMPCControllerWrapper:
         ref_gen  = partial(mpc_utils.reference_generator_dfcip_online, config.N, config.dt_mpc, config.mass, config.grav, config.h_min, config.h_max,
                            config.a_default, config.tau_v,
                            config.alpha_default, config.tau_omega, config.az_default,
-                           height_reference=getattr(config, "height_reference", "measured"))
+                           height_reference=getattr(config, "height_reference", "measured"),
+                           speed_reference=getattr(config, "speed_reference", "measured"))
 
         def work(reference, parameter, W, x0, X_init, U_init):
             X_it, U_it, D_it = X_init, U_init, None

@@ -292,7 +292,13 @@ def reference_generator_dfcip_online(
     cmd: jax.Array,
     rate0: jax.Array,
     height_reference: str = "measured",
+    speed_reference: str = "measured",
 ):
+    # speed_reference: "measured" (original) = the forward-speed and yaw-rate references start each
+    # solve from the measured v / omega and move towards the command profile with slope <= a_default /
+    # alpha_default, so a speed runaway drags the reference with it; "command" = the command profile
+    # itself (second order towards the command, continued between solves through rate0), independent
+    # of the measurement: the feedback acts only through the initial state of the prediction.
     # height_reference: "measured" (original) = the CoM height reference starts each solve from the
     # measured height and vertical velocity and returns to the command with a rate-limited P-law, so
     # while the CoM sinks the reference sinks with it over the horizon; "command" = the setpoint
@@ -373,6 +379,8 @@ def reference_generator_dfcip_online(
 
         omega_prof_next, acc_omega_next = second_order(omega_prof, acc_omega, omega_des, tau_omega)
         omega_next = move_towards(omega, omega_prof_next, alpha_default * dt)
+        if speed_reference == "command":
+            v_next, omega_next = v_prof_next, omega_prof_next
 
         vx_next = v_next * jnp.cos(theta)
         vy_next = v_next * jnp.sin(theta)
