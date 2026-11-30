@@ -21,6 +21,12 @@ def _terminal_stability(pcom, vcom, c, theta, v, grav, terminal):
     midpoint, v_c = v [cos theta, sin theta] the contact-midpoint velocity. Zero when the CoM is
     over the contacts AND moves with them, so it does not ask the robot to stop (unlike the
     absolute capture point) but penalises the CoM drifting away from the wheels."""
+    if terminal in ("dcm0", "dcm_tail"):   # dcm_tail: terminal cost as dcm0 (the tail needs u)
+        # Linear DCM: omega0 = sqrt(g / h0) with the nominal CoM height h0 = 0.4 m (as in the LIP /
+        # DCM literature), so the condition is linear in the state and does not couple to the height.
+        omega0 = jnp.sqrt(jnp.absolute(grav) / 0.4)
+        v_c = v * jnp.array([jnp.cos(theta), jnp.sin(theta)])
+        return (pcom[:2] - c[:2]) + (vcom[:2] - v_c) / omega0
     if terminal == "dcm":
         h = jnp.maximum(pcom[2] - c[2], 0.1)
         omega0 = jnp.sqrt(jnp.absolute(grav) / h)
@@ -717,3 +723,113 @@ def talos_wb_obj(n_joints,n_contact,N,W,reference,x, u, t):
 
 #     return J_x(x,u).T@W@J_x(x,u), J_u(x,u).T@W@J_u(x,u), J_x(x,u).T@W@J_u(x,u)
 #     # return J_x(x,u).T@W@J_x(x,u), J_u(x,u).T@W@J_u(x,u), J_x(x,u).T@W@J_u(x,u)
+
+
+# ---------------------------------------------------------------------------------------------
+# Constrained formulation of the wheeled DFCIP MPC (branch `baseline`, config.mpc_solver = "ip").
+#
+# The original formulation (wheeled_dfcip_obj above) adds every physical constraint to the cost
+# as a quadratic penalty with weight w_eq = 1e6 and solves the result with one FDDP step. Here the
+# same reduced model is posed as a constrained OCP and solved with the primal-dual interior-point
+# SQP of jax_ocp_solvers (ip_mpc, HIPPO-style), so the constraints hold at the KKT point instead of
+# being traded against tracking:
+#   equalities   (stage)  zero centroidal moment of the contact forces about the CoM (3);
+#                         the contact midpoint stays on the ground: vc_z + dt * ac_z = 0 (1)
+#   inequalities (stage)  unilateral contact fz >= fz_min (2); friction pyramid in the heading
+#                         frame |f_t|, |f_n| <= mu fz (8, the original MPC had no friction cone);
+#                         input bounds |a|, |ac_z|, |alpha| <= bound (6)
+#   cost                  the tracking and regularisation terms of the original, plus the terminal
+#                         stability term (w_stab) as a terminal cost.
+# W is the same diagonal weight matrix as the original (mpc_wrapper_dfcip.weight_matrix), so the
+# tracking weights stay comparable; w_eq is not used.
+# ---------------------------------------------------------------------------------------------
+
+def _dfcip_contacts(wheel_offset, c, theta):
+    ct, st = jnp.cos(theta), jnp.sin(theta)
+    R = jnp.array([[ct, -st, 0.0], [st, ct, 0.0], [0.0, 0.0, 1.0]])
+    off = jnp.array([0.0, wheel_offset / 2.0, 0.0])
+    return c + R @ off, c - R @ off, R
+
+
+def _dfcip_tracking_residual(N, W, reference, x, u, t, terminal, grav):
+    """Weighted residual r with cost 0.5 * r'r (stage: state + input tracking; terminal: state
+    tracking + terminal stability). Shared by the cost and its Gauss-Newton Hessian."""
+    x_ref = reference[t, :13]
+    u_ref = reference[t, 13:22]
+    sw = lambda i: jnp.sqrt(W[i, i])
+    ws = jnp.array([sw(0), sw(0), sw(1), sw(2), sw(2), sw(3), sw(4), sw(4), sw(4),
+                    sw(5), sw(6), sw(7), sw(8)])
+    wu = jnp.array([sw(9), sw(10), sw(11), sw(12), sw(12), sw(13), sw(12), sw(12), sw(13)])
+    r_x = ws * (x - x_ref)
+    r_u = wu * (u - u_ref)
+    h_stab = _terminal_stability(x[0:3], x[3:6], x[6:9], x[10], x[11], grav, terminal)
+    r_stage = jnp.concatenate([r_x, r_u, jnp.zeros(2)])
+    r_term = jnp.concatenate([r_x, jnp.zeros(9), sw(15) * h_stab])
+    return jnp.where(t == N, r_term, r_stage)
+
+
+def wheeled_dfcip_obj_constrained(N, W, reference, x, u, t, terminal="com", grav=9.81):
+    r = _dfcip_tracking_residual(N, W, reference, x, u, t, terminal, grav)
+    return 0.5 * jnp.dot(r, r)
+
+
+def wheeled_dfcip_hessian_gn_constrained(N, W, reference, x, u, t, terminal="com", grav=9.81):
+    """Gauss-Newton Hessian of wheeled_dfcip_obj_constrained (exact for the quadratic terms)."""
+    res = lambda x_, u_: _dfcip_tracking_residual(N, W, reference, x_, u_, t, terminal, grav)
+    Jx = jax.jacobian(res, 0)(x, u)
+    Ju = jax.jacobian(res, 1)(x, u)
+    return Jx.T @ Jx, Ju.T @ Ju, Jx.T @ Ju
+
+
+def wheeled_dfcip_equality(wheel_offset, dt, x, u, t, parameter=None):
+    """Stage equalities h(x, u) = 0: zero moment about the CoM (3), contact on the ground (1)."""
+    pcom, c, vc_z, theta = x[0:3], x[6:9], x[9], x[10]
+    fl, fr = u[3:6], u[6:9]
+    pl, pr, _ = _dfcip_contacts(wheel_offset, c, theta)
+    moment = jnp.cross(pl - pcom, fl) + jnp.cross(pr - pcom, fr)
+    return jnp.concatenate([moment, jnp.array([vc_z + dt * u[1]])])
+
+
+def wheeled_dfcip_terminal_inequality(N, eps, terminal, grav, x, u, t, parameter=None):
+    """Terminal stability constraint |h_stab(x_{N-1})|_inf <= eps on the state of the last stage
+    (4 rows; inactive, -1, at the other stages). A state-only constraint: imposing it on
+    x_N = f(x_{N-1}, u_{N-1}) instead lets the last input alone satisfy it, which through the
+    zero-moment equality means an arbitrarily large vertical force (f_x = f_z (p - c)_x / (p - c)_z).
+    With terminal = "dcm"/"dcm0" this is the capturability (stability) constraint of the pendulum:
+    the divergent component of the CoM motion relative to the moving contacts vanishes at the end
+    of the horizon (up to eps)."""
+    if terminal == "dcm_tail":
+        # Bounded-solution (stability) condition of the pendulum relative to the contact, with the
+        # contact keeping its last acceleration after the horizon (constant-acceleration tail):
+        # e = p - c obeys e'' = omega0^2 e - c'', whose bounded solution has e + e'/omega0 = c''/omega0^2.
+        # c'' = a t + v omega n (tangential and centripetal). Linear DCM (omega0 from h0 = 0.4 m).
+        omega0 = jnp.sqrt(jnp.absolute(grav) / 0.4)
+        theta, v, w = x[10], x[11], x[12]
+        t_hat = jnp.array([jnp.cos(theta), jnp.sin(theta)])
+        n_hat = jnp.array([-jnp.sin(theta), jnp.cos(theta)])
+        c_acc = u[0] * t_hat + v * w * n_hat
+        h = (x[0:2] - x[6:8]) + (x[3:5] - v * t_hat) / omega0 - c_acc / omega0 ** 2
+    else:
+        h = _terminal_stability(x[0:3], x[3:6], x[6:9], x[10], x[11], grav, terminal)
+    rows = jnp.concatenate([h - eps, -h - eps])
+    return jnp.where(t == N - 1, rows, -jnp.ones(4))
+
+
+def wheeled_dfcip_inequality(mu, fz_min, fz_max, x, u, t, parameter):
+    """Stage inequalities g(x, u) <= 0: normal force fz_min <= fz <= fz_max (4), friction pyramid in
+    the heading frame (8), input bounds (6). parameter = (a_max, ac_z_max, alpha_max), the bounds of the
+    weight phase (a runtime input, passed through the solver's `parameter`)."""
+    u_bound = parameter
+    theta = x[10]
+    ct, st = jnp.cos(theta), jnp.sin(theta)
+    def cone(f):
+        ft = ct * f[0] + st * f[1]          # along the heading (rolling direction)
+        fn = -st * f[0] + ct * f[1]         # along the axle
+        return jnp.array([ft - mu * f[2], -ft - mu * f[2], fn - mu * f[2], -fn - mu * f[2]])
+    fl, fr = u[3:6], u[6:9]
+    ub = jnp.asarray(u_bound)
+    return jnp.concatenate([
+        jnp.array([fz_min - fl[2], fz_min - fr[2], fl[2] - fz_max, fr[2] - fz_max]),
+        cone(fl), cone(fr),
+        u[0:3] - ub, -u[0:3] - ub,
+    ])

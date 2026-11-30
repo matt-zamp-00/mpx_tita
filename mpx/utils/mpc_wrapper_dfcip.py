@@ -10,6 +10,7 @@ import mpx.utils.objectives as mpc_objectives
 import mujoco
 from mujoco import mjx
 import mpx.jax_ocp_solvers.optimizers as optimizers
+import mpx.utils.ip_solver as ip_solver
 
 
 @struct.dataclass
@@ -42,6 +43,17 @@ class MPCState:
     D0_shifted : jax.Array
     ref_rate   : jax.Array   # [v, acc_v, omega, acc_omega] the next reference starts from
     integral   : WBCIntegral  # WBC integral memory (carried unchanged by the MPC)
+    # Constrained solver (config.mpc_solver = "ip"): warm start of the multipliers and slacks,
+    # shifted like X/U (unused, zeros, with "fddp").
+    V0_shifted     : jax.Array   # (n, N+1, nx) dynamics multipliers
+    Veq0_shifted   : jax.Array   # (n, N, n_eq) equality multipliers
+    Vineq0_shifted : jax.Array   # (n, N, n_ineq) inequality multipliers (> 0)
+    slack0_shifted : jax.Array   # (n, N, n_ineq) inequality slacks (> 0)
+    reg            : jax.Array   # (n,) Riccati regularisation, adapted by the solver
+    # Last MPC plan, for the WBC (config.wbc_reference = "plan"): tracked at t_plan after the solve.
+    X_plan : jax.Array   # (n, N+1, nx)
+    U_plan : jax.Array   # (n, N, nu)
+    t_plan : jax.Array   # (n,) time since the solve that produced X_plan, s
 
 
 class BatchedMPCControllerWrapper:
@@ -114,6 +126,49 @@ class BatchedMPCControllerWrapper:
             for _ in range(self.mpc_iterations):
                 X_it, U_it, D_it = fddp(reference, parameter, W, x0, X_it, U_it)
             return X_it, U_it, D_it
+
+        # Constrained formulation (objectives.wheeled_dfcip_*_constrained), interior-point SQP.
+        self.mpc_solver = getattr(config, "mpc_solver", "fddp")
+        if self.mpc_solver not in ("fddp", "ip"):
+            raise ValueError('config.mpc_solver must be "fddp" or "ip"')
+        self.wbc_reference = getattr(config, "wbc_reference", "measured")
+        if self.wbc_reference not in ("measured", "plan"):
+            raise ValueError('config.wbc_reference must be "measured" or "plan"')
+        self._n_eq, self._n_ineq = 4, 18
+        cost_c = partial(mpc_objectives.wheeled_dfcip_obj_constrained, config.N, terminal=terminal, grav=config.grav)
+        hess_c = partial(mpc_objectives.wheeled_dfcip_hessian_gn_constrained, config.N, terminal=terminal, grav=config.grav)
+        self._equality = partial(mpc_objectives.wheeled_dfcip_equality, config.d, config.dt_mpc)
+        ineq_stage = partial(mpc_objectives.wheeled_dfcip_inequality,
+                             getattr(config, "mu_mpc", config.mu), getattr(config, "fz_min_mpc", 5.0),
+                             getattr(config, "fz_max_mpc", config.mass * config.grav))
+        eps = getattr(config, "terminal_constraint_eps", None)
+        if eps is None:
+            self._inequality = ineq_stage
+        else:
+            self._n_ineq += 4
+            ineq_term = partial(mpc_objectives.wheeled_dfcip_terminal_inequality, config.N, float(eps),
+                                terminal, config.grav)
+            self._inequality = lambda x, u, t, parameter: jnp.concatenate(
+                [ineq_stage(x, u, t, parameter), ineq_term(x, u, t, parameter)])
+        ls = getattr(config, "ip_line_search", "rti")
+        if ls == "original":
+            ip_fn = optimizers.ip_mpc
+        elif ls in ("merit", "rti"):
+            ip_fn = partial(ip_solver.ip_mpc_merit, acceptance=ls)
+        else:
+            raise ValueError('config.ip_line_search must be "rti", "merit" or "original"')
+        ip = partial(ip_fn, cost_c, dynamics, hess_c, False,
+                     equality=self._equality, inequality=self._inequality,
+                     multiplier_regularization=getattr(config, "ip_multiplier_regularization", 1e-8))
+
+        def work_ip(reference, parameter, W, x0, X, U, V, Veq, Vineq, slack, reg):
+            for _ in range(self.mpc_iterations):
+                X, U, V, Veq, Vineq, slack, reg, _, _, _ = ip(
+                    reference, parameter, W, x0, X, U, V, Veq_in=Veq, Vineq_in=Vineq, slack_in=slack,
+                    regularization=reg)
+            return X, U, V, Veq, Vineq, slack, reg
+        self._solve_ip = jax.jit(jax.vmap(work_ip))
+        self._cold_jit = jax.jit(self._init_solver_memory)
 
         dt_wbc = config.dt_wbc
         n_contacts = 1
@@ -199,7 +254,28 @@ class BatchedMPCControllerWrapper:
             D0_shifted=self._D0_init,
             ref_rate=ref_rate,
             integral=self.init_integral(),
+            **self._init_solver_memory(X_init, self._U0_init),
         )
+
+    def _init_solver_memory(self, X, U):
+        """Multipliers and slacks for a cold start from the guess (X, U): slack = max(-g, 1e-2),
+        inequality multipliers = barrier0 / slack, all other multipliers zero."""
+        cfg, n = self.config, self.n_env
+        bounds = self._u_bounds(cfg.W_mpc["W"]["weights"], n)
+        g = jax.vmap(lambda X_, U_, b: jax.vmap(lambda x, u, t: self._inequality(x, u, t, b))(
+            X_[:-1], U_, jnp.arange(cfg.N)))(X, U, bounds)
+        slack = jnp.maximum(-g, 1e-2)
+        return dict(
+            V0_shifted=jnp.zeros((n, cfg.N + 1, cfg.nx)),
+            Veq0_shifted=jnp.zeros((n, cfg.N, self._n_eq)),
+            Vineq0_shifted=getattr(cfg, "ip_barrier0", 1e-2) / slack,
+            slack0_shifted=slack,
+            reg=jnp.full((n,), getattr(cfg, "ip_regularization0", 1e-6)),
+            X_plan=X, U_plan=U, t_plan=jnp.zeros((n,)),
+        )
+
+    def _u_bounds(self, weights, n):
+        return jnp.tile(jnp.array([float(weights[k]) for k in ("a_max", "ac_z_max", "alpha_max")]), (n, 1))
 
     def init_integral(self) -> WBCIntegral:
         """WBC integral memory at zero (no previous wheel speed: the first step only primes it)."""
@@ -237,7 +313,35 @@ class BatchedMPCControllerWrapper:
         x_ref, u_ref, rates = self._ref_gen(x0, cmd, state.ref_rate)
         reference = jnp.concatenate([x_ref, u_ref], axis=-1)
 
-        X, U, D = self.solve(reference, None, x0, state.X0_shifted, state.U0_shifted, phase)
+        extra = {}
+        if self.mpc_solver == "ip":
+            W = self.weight_matrix(self.config.W_mpc[phase]["weights"])
+            n = self.n_env
+            X, U, V, Veq, Vineq, slack, reg = self._solve_ip(
+                reference, self._u_bounds(self.config.W_mpc[phase]["weights"], n), jnp.tile(W, (n, 1, 1)),
+                x0, state.X0_shifted, state.U0_shifted, state.V0_shifted, state.Veq0_shifted,
+                state.Vineq0_shifted, state.slack0_shifted, state.reg)
+            # A non-finite iterate (should not happen) restarts that robot from a cold guess.
+            ok = jnp.all(jnp.isfinite(U), axis=(1, 2)) & jnp.all(jnp.isfinite(X), axis=(1, 2))
+            cold = self._cold_jit(jnp.broadcast_to(x0[:, None, :], X.shape), self._U0_init)
+            pick = lambda a, b: jnp.where(ok.reshape((-1,) + (1,) * (a.ndim - 1)), a, b)
+            X, U = pick(X, cold["X_plan"]), pick(U, cold["U_plan"])
+            extra = dict(V0_shifted=self.shift_warm_start(pick(V, cold["V0_shifted"])),
+                         Veq0_shifted=self.shift_warm_start(pick(Veq, cold["Veq0_shifted"])),
+                         Vineq0_shifted=self.shift_warm_start(pick(Vineq, cold["Vineq0_shifted"])),
+                         slack0_shifted=self.shift_warm_start(pick(slack, cold["slack0_shifted"])),
+                         reg=pick(reg, cold["reg"]))
+            if getattr(cfg, "terminal_constraint_eps", None) is not None:
+                # The terminal rows are constant (-1, inactive) before the last stage. The fractional
+                # shift would move the last stage's slack and multiplier into stage N-2, where the
+                # slack cannot satisfy g + s = 0 and the multiplier then grows without bound: reset
+                # them to the exact values of an inactive row (s = 1, multiplier ~ 0).
+                sl = extra["slack0_shifted"].at[:, :-1, -4:].set(1.0)
+                vi = extra["Vineq0_shifted"].at[:, :-1, -4:].set(1e-8)
+                extra.update(slack0_shifted=sl, Vineq0_shifted=vi)
+            D = jnp.zeros_like(X)
+        else:
+            X, U, D = self.solve(reference, None, x0, state.X0_shifted, state.U0_shifted, phase)
 
         new_a     = U[:, 0, 0]
         new_ac_z  = U[:, 0, 1]
@@ -257,6 +361,12 @@ class BatchedMPCControllerWrapper:
             D0_shifted=new_D0,
             ref_rate=self.rate_ahead(rates),  # one MPC period ahead
             integral=state.integral,
+            V0_shifted=extra.get("V0_shifted", state.V0_shifted),
+            Veq0_shifted=extra.get("Veq0_shifted", state.Veq0_shifted),
+            Vineq0_shifted=extra.get("Vineq0_shifted", state.Vineq0_shifted),
+            slack0_shifted=extra.get("slack0_shifted", state.slack0_shifted),
+            reg=extra.get("reg", state.reg),
+            X_plan=X, U_plan=U, t_plan=jnp.zeros_like(state.t_plan),
         )
         return new_state, reference
 
@@ -320,7 +430,8 @@ class BatchedMPCControllerWrapper:
             state.sol.a, state.sol.alpha)
         if tau_residual is not None:
             tau_cmd = tau_cmd + jnp.asarray(tau_residual)
-        return state.replace(integral=integral), tau_cmd, qddot, fl, fr, desired
+        new_state = state.replace(integral=integral, t_plan=state.t_plan + self.config.dt_wbc)
+        return new_state, tau_cmd, qddot, fl, fr, desired
 
     # Task-space residual (method B): 8 channels, all accelerations.
     RESIDUAL_LAYOUT = (
@@ -412,12 +523,35 @@ class BatchedMPCControllerWrapper:
         fcl   = u_mpc[:, 3:6]
         fcr   = u_mpc[:, 6:9]
 
-        pcom_curr  = x_mpc[:, 0:3]
-        vcom_curr  = x_mpc[:, 3:6]
         pl_curr    = pl_world
         pr_curr    = pr_world
         dpl_curr   = dpl_world
         dpr_curr   = dpr_world
+        if self.wbc_reference == "plan":
+            # Track the MPC plan at the time elapsed since its solve (state linearly interpolated
+            # between nodes, input held over its node), so the WBC task errors are the deviation
+            # of the robot from the plan, not zero by construction.
+            Nn = cfg.N
+            s_ = jnp.clip(state.t_plan / cfg.dt_mpc, 0.0, Nn - 1e-9)
+            i0 = jnp.floor(s_).astype(jnp.int32)
+            w_ = (s_ - i0)[:, None]
+            bidx = jnp.arange(B)
+            x_mpc = state.X_plan[bidx, i0] * (1.0 - w_) + state.X_plan[bidx, i0 + 1] * w_
+            u_mpc = state.U_plan[bidx, i0]
+            a, ac_z, alpha = u_mpc[:, 0], u_mpc[:, 1], u_mpc[:, 2]
+            fcl, fcr = u_mpc[:, 3:6], u_mpc[:, 6:9]
+            ct_p, st_p = jnp.cos(x_mpc[:, 10]), jnp.sin(x_mpc[:, 10])
+            lat = jnp.stack([-st_p, ct_p, jnp.zeros((B,))], axis=1) * (cfg.d / 2.0)    # R(theta) [0, d/2, 0]
+            dc_p = jnp.stack([x_mpc[:, 11] * ct_p, x_mpc[:, 11] * st_p, x_mpc[:, 9]], axis=1)
+            dlat = jnp.stack([-ct_p, -st_p, jnp.zeros((B,))], axis=1) * (cfg.d / 2.0) * x_mpc[:, 12:13]
+            # xy from the plan, z measured (the plan's contact height is flat-ground).
+            pl_curr = (x_mpc[:, 6:9] + lat).at[:, 2].set(pl_world[:, 2])
+            pr_curr = (x_mpc[:, 6:9] - lat).at[:, 2].set(pr_world[:, 2])
+            dpl_curr = (dc_p + dlat).at[:, 2].set(dpl_world[:, 2])
+            dpr_curr = (dc_p - dlat).at[:, 2].set(dpr_world[:, 2])
+
+        pcom_curr  = x_mpc[:, 0:3]
+        vcom_curr  = x_mpc[:, 3:6]
         theta_curr = x_mpc[:, 10]
         v_curr     = x_mpc[:, 11]
         w_curr     = x_mpc[:, 12]

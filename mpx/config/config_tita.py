@@ -28,6 +28,28 @@ mpc_iterations = 1
 # (original), "dcm" = capture point relative to the moving contacts (objectives._terminal_stability).
 terminal_stability = "com"
 wbc_lookahead_dt = 0.0
+# Baseline redesign (branch `baseline`). Defaults reproduce the original controller.
+# mpc_solver: "fddp" = constraints as penalties (w_eq) + one FDDP step (original);
+#             "ip"   = constrained OCP (objectives.wheeled_dfcip_*_constrained) solved with the
+#                      primal-dual interior-point SQP of jax_ocp_solvers (ip_mpc).
+mpc_solver = "fddp"
+mu_mpc = 0.9                       # friction coefficient of the MPC cone ("ip" only)
+fz_min_mpc = 5.0                   # N, minimum normal force per wheel in the MPC ("ip" only)
+fz_max_mpc = 27.68978 * 9.81      # N, maximum normal force per wheel (= m g: CoM vertical acceleration <= g)
+ip_barrier0 = 1e-2                 # initial complementarity of a cold start
+ip_regularization0 = 1e-6          # initial Riccati regularisation
+ip_multiplier_regularization = 1e-8
+# Step acceptance of the IP solver (mpx/utils/ip_solver.py): "rti" = full fraction-to-boundary
+# step (real-time iteration); "merit" = exact l1 merit function of the barrier problem;
+# "original" = jax_ocp_solvers.ip_mpc (primal OR complementarity decrease).
+ip_line_search = "rti"
+# Terminal stability as a hard constraint ("ip" only): |h_stab(x_N)|_inf <= eps (m), with h_stab
+# selected by terminal_stability. None = terminal cost only (weight w_stab).
+terminal_constraint_eps = None
+# wbc_reference: "measured" = WBC task position/velocity references equal the measurement, only
+#                the MPC feedforward acts (original); "plan" = the MPC plan at the time elapsed
+#                since its solve, so the WBC PD terms act on the deviation from the plan.
+wbc_reference = "measured"
 
 dt_sim = 1.0 / simulation_frequency
 dt_wbc = 1.0 / whole_body_frequency
