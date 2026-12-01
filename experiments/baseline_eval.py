@@ -217,13 +217,19 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
     x0 = None
     tita_state = None
 
-    log = {k: [] for k in ("t", "cmd", "v", "w", "com_h", "tilt", "tau", "power")}
+    log = {k: [] for k in ("t", "cmd", "v", "w", "com_h", "tilt", "tau", "power", "prof")}
+    # Shaped command profile of the MPC reference generator ([v, acc_v, omega, acc_omega],
+    # MPCState.ref_rate): separates the lag of the reference shaping from the controller's
+    # own tracking error (rmse_*_prof). See D-24 in docs/DECISIONS.md.
+    prof = np.zeros(4)
     mpc_ms, wbc_ms = [], []
     fell_at = None
 
     for k in range(n_steps):
         t = k * dt
-        cmd = command_at(segments, t)
+        # Continuous trajectories (tracking_scenarios.py) carry a command(t) function; the
+        # scripted scenarios above are piecewise constant. See D-24 in docs/DECISIONS.md.
+        cmd = scenario["command"](t) if "command" in scenario else command_at(segments, t)
         mpc_due = _mpc_due(k, sim_frequency, config.mpc_frequency)
         wbc_due = k % wbc_period == 0
 
@@ -240,6 +246,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
             mpc_state, _ = mpc.run(mpc_state, x0[None, :], jnp.asarray(cmd)[None, :])
             jax.block_until_ready(mpc_state.sol.a)
             mpc_ms.append(1e3 * (time.perf_counter() - tic))
+            prof = np.asarray(mpc_state.ref_rate[0])
 
         if wbc_due:
             tic = time.perf_counter()
@@ -261,7 +268,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
             power = float(np.sum(np.abs(data.actuator_force * data.qvel[act_dof])))
             log["t"].append(t); log["cmd"].append(cmd); log["v"].append(x0_np[11])
             log["w"].append(x0_np[12]); log["com_h"].append(com_h); log["tilt"].append(tilt)
-            log["tau"].append(tau_np); log["power"].append(power)
+            log["tau"].append(tau_np); log["power"].append(power); log["prof"].append(prof)
 
             if not np.all(np.isfinite(tau_np)) or tilt > FALL_TILT_RAD or com_h < FALL_COM_HEIGHT:
                 fell_at = t
@@ -290,6 +297,12 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
         rmse_v=rmse(e_v), rmse_v_steady=rmse(e_v[steady]),
         rmse_w=rmse(e_w), rmse_w_steady=rmse(e_w[steady]),
         rmse_h=rmse(e_h), rmse_h_steady=rmse(e_h[steady]),
+        # error of the robot w.r.t. the shaped profile (controller), and of the profile w.r.t.
+        # the command (reference shaping)
+        rmse_v_prof=rmse(traj["v"] - traj["prof"][:, 0]) if t_arr.size else float("nan"),
+        rmse_w_prof=rmse(traj["w"] - traj["prof"][:, 2]) if t_arr.size else float("nan"),
+        rmse_v_shaping=rmse(traj["prof"][:, 0] - cmd_arr[:, 0]) if t_arr.size else float("nan"),
+        rmse_w_shaping=rmse(traj["prof"][:, 2] - cmd_arr[:, 2]) if t_arr.size else float("nan"),
         max_tilt_deg=float(np.degrees(traj["tilt"].max())) if t_arr.size else float("nan"),
         mean_abs_tau=float(np.mean(np.abs(traj["tau"]))) if t_arr.size else float("nan"),
         peak_abs_tau=float(np.max(np.abs(traj["tau"]))) if t_arr.size else float("nan"),

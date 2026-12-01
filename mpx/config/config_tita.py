@@ -69,6 +69,12 @@ PRESETS = {
     "tuned":    ["terminal_stability=dcm", "W_mpc.w_stab=1e6", "dt_mpc=0.05"],
     "baseline": ["mpc_solver=ip", "wbc_reference=plan", "terminal_stability=dcm_tail",
                  "terminal_constraint_eps=0.005", "height_reference=command"],
+    # baseline + stiffer yaw-rate and height tracking (w_a unchanged: lowering it costs robustness).
+    # v2 172/190 vs 174 (1 fixed / 3 broken, p = 0.63); held-out yaw error vs profile 0.058 -> 0.041
+    # rad/s, height RMSE 2.0 -> 1.0 mm. See D-28, D-30 in docs/DECISIONS.md.
+    "baseline_tracking": ["mpc_solver=ip", "wbc_reference=plan", "terminal_stability=dcm_tail",
+                          "terminal_constraint_eps=0.005", "height_reference=command",
+                          "W_mpc.w_omega=500", "W_mpc.w_pcomz=2e5"],
 }
 
 dt_sim = 1.0 / simulation_frequency
