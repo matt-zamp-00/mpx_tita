@@ -411,7 +411,7 @@ class BatchedMPCControllerWrapper:
         if base_rp is not None:
             desired = self._apply_base_rp_jit(desired, base_rp)
         if com_z_ref is not None:
-            # See D-06 in docs/DECISIONS.md (jump thrust).
+            # See D-23 in docs/DECISIONS.md (jump thrust).
             idx = self._index_variables_qp
             zr = jnp.broadcast_to(jnp.atleast_2d(jnp.asarray(com_z_ref)), (desired.shape[0], 3))
             desired = desired.at[:, idx['com_pos'] + 2].set(zr[:, 0])
@@ -446,7 +446,7 @@ class BatchedMPCControllerWrapper:
         return new_state, tau_cmd, qddot, fl, fr, desired
 
     def _apply_base_rp_impl(self, desired, base_rp):
-        # See D-03 in docs/DECISIONS.md: roll/pitch enter only the WBC base-orientation task (the
+        # See D-20 in docs/DECISIONS.md: roll/pitch enter only the WBC base-orientation task (the
         # reduced MPC model has no base orientation); the CoM and wheel tasks are unchanged, so the
         # legs re-arrange under a CoM that stays where the MPC plans it. ZYX (yaw-pitch-roll) Euler
         # convention, angles about the heading frame axes.

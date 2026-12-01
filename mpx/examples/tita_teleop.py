@@ -9,7 +9,7 @@ The robot starts folded on the ground (as the real one does). Keys (click the vi
     PgUp/PgDn CoM height level (0.28 / 0.34 / 0.40 m)
     Home/End pitch   Insert/Delete roll   9 level the base
 Headless check of a scripted sequence: --script "7@0.5,5@12,8@16" --duration 22 (key@time).
-Design decisions: D-02 ... D-06 in docs/DECISIONS.md (thesis repository).
+Design decisions: D-19 ... D-23 in docs/DECISIONS.md (thesis repository).
 """
 import argparse
 import os
@@ -104,7 +104,7 @@ def main():
         k, v = kv.split("=")
         old = getattr(params, k)
         setattr(params, k, v.lower() in ("1", "true", "yes") if isinstance(old, bool) else type(old)(v))
-    # The stand-up handover asks for CoM heights below the locomotion range (D-05).
+    # The stand-up handover asks for CoM heights below the locomotion range (D-22).
     config.h_min = min(config.h_min, params.standup_h_min)
 
     model = mujoco.MjModel.from_xml_path(os.path.join(dir_path, "..", "data", "tita", f"scene_{args.scene}.xml"))
@@ -190,7 +190,7 @@ def main():
                     mpc_state, _ = mpc.run(mpc_state, x0[None, :], jnp.asarray(out["cmd"])[None, :], out["phase"])
                 axy = None
                 if out.get("thrust_acc") is not None:
-                    # See D-06: ground reaction force through the CoM during the thrust.
+                    # See D-23: ground reaction force through the CoM during the thrust.
                     # Moment of the ground force about the CoM M = r x f, r = contact - CoM; choose
                     # f_xy so that M = -k_L L (L: centroidal angular momentum, world frame):
                     # f_x = (dx f_z + k L_y) / h, f_y = (dy f_z - k L_x) / h.
@@ -202,7 +202,7 @@ def main():
                     axy = f_ / config.mass
                 ww = None
                 if tele.mode == "jump_thrust" and params.jump_wheel_weight != 1.0:
-                    # See D-06: wheel tasks down-weighted during the thrust.
+                    # See D-23: wheel tasks down-weighted during the thrust.
                     ww = dict(config.W_wbc[out["phase"]]["weights"])
                     ww["w_lwheel"] = ww["w_lwheel"] * params.jump_wheel_weight
                     ww["w_rwheel"] = ww["w_rwheel"] * params.jump_wheel_weight

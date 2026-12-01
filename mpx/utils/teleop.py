@@ -3,7 +3,7 @@
 Reproduces in simulation the way the real robot is driven with the DDT remote / keyboard
 controller: predefined maneuvers (transform up, transform down, jump, idle) and continuous
 commands (forward speed, yaw rate, base roll and pitch, three CoM height levels).
-Design decisions: D-02 ... D-06 in docs/DECISIONS.md (thesis repository).
+Design decisions: D-19 ... D-23 in docs/DECISIONS.md (thesis repository).
 
 Pieces:
   TeleopCommand  the operator's command and the key bindings (GLFW key codes of the MuJoCo viewer).
@@ -24,7 +24,7 @@ except ImportError:  # headless use
 # DDT transform parameters, copied from ddt_ros2_control/controller/rl_controller/config/tita/
 # controllers.yaml (transform_up, transform_down). Joint order and signs are the same in the DDT
 # URDF and in mpx/data/tita/tita.xml (left hip roll, hip pitch, knee, wheel, then right).
-# See D-05 in docs/DECISIONS.md.
+# See D-22 in docs/DECISIONS.md.
 # --------------------------------------------------------------------------------------------
 KNEE_MIN = -2.670354  # tita.xml joint_*_leg_3 lower limit; DDT's -2.7 is clipped to it
 DDT = dict(
@@ -61,7 +61,7 @@ def rate_limit(current, target, max_rate, dt):
 
 
 # --------------------------------------------------------------------------------------------
-# Operator command. See D-02 (interface) and D-04 (height levels) in docs/DECISIONS.md.
+# Operator command. See D-19 (interface) and D-21 (height levels) in docs/DECISIONS.md.
 # --------------------------------------------------------------------------------------------
 @dataclass
 class TeleopCommand:
@@ -156,17 +156,17 @@ class TeleopCommand:
 # --------------------------------------------------------------------------------------------
 @dataclass
 class TeleopParams:
-    # Rate limits of the references sent to the MPC/WBC (D-04): the height command is a ramp, not
+    # Rate limits of the references sent to the MPC/WBC (D-21): the height command is a ramp, not
     # a step (with height_reference=command the MPC reference is the command itself).
     height_rate: float = 0.15        # m/s, height level changes and stand-up
     rp_rate: float = 0.5             # rad/s, roll/pitch
-    # Stand-up handover (D-05): the MPC starts from the CoM height reached by transform_up.
+    # Stand-up handover (D-22): the MPC starts from the CoM height reached by transform_up.
     standup_h_min: float = 0.14      # m, lowest height the reference generator may ask for
     standup_tol: float = 0.01        # m, "W_standup" -> "W" once the CoM is this close to the level
-    # Transform down (D-05): the MPC lowers the robot to this height, then the joint PD folds it.
+    # Transform down (D-22): the MPC lowers the robot to this height, then the joint PD folds it.
     down_height: float = 0.20        # m
     down_speed_tol: float = 0.05     # m/s, the robot must have stopped first
-    # Jump (D-06).
+    # Jump (D-23).
     jump_crouch: float = 0.28        # m, CoM height before the thrust
     jump_acc: float = 5.0            # m/s^2, upward CoM acceleration commanded during the thrust
                                      # (5: 0.22 s of flight, base +7 cm; 7 and 9.81 fall at landing)
@@ -254,7 +254,7 @@ class Teleop:
         elif req == "jump" and self.mode == "walk":
             self._enter("jump_crouch")
 
-        # Roll/pitch references follow the command with a rate limit (D-03), only while walking.
+        # Roll/pitch references follow the command with a rate limit (D-20), only while walking.
         target_r, target_p = (c.roll, c.pitch) if self.mode == "walk" else (0.0, 0.0)
         self.roll = rate_limit(self.roll, target_r, p.rp_rate, self.dt)
         self.pitch = rate_limit(self.pitch, target_p, p.rp_rate, self.dt)
