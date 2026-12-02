@@ -184,19 +184,61 @@ class WholeBodyMPCWrapper:
                                x_ref[..., 6:8]], axis=-1)       # (n, N+1, 8)
         return ref, rates
 
-    def run(self, state: WBState, x0, cmd, qpos=None, qvel=None, ground=None, phase="W"):
+    def schedule_arrays(self, ground, schedule=None):
+        """Parameter block and reference block of the contact schedule (D-40), always full size so
+        that rolling and stepping use the same compiled solve. schedule: None (both wheels in
+        contact at every stage) or a dict of per-stage arrays (N+1 stages, see tita_step.Schedule):
+        c (N+1, 2), zg (N+1, 2), g_com (N+1,), com_xy (N+1, 2), p_swing (N+1, 6), com_z (N+1,) or None."""
+        n, N1 = ground.shape[0], self.N + 1
+        if schedule is None:
+            c = jnp.ones((n, N1, 2))
+            zg = jnp.broadcast_to(jnp.asarray(ground)[:, None, :], (n, N1, 2))
+            extra = jnp.zeros((n, N1, wb.N_REF - wb.N_REF_BASE - 2))
+            com_z = com_v = None
+            self._theta_override = None
+        else:
+            f = lambda k, d=None: jnp.asarray(schedule[k], dtype=jnp.float64)[None]
+            c, zg = f("c"), f("zg")
+            mode = jnp.full((1, N1, 1), float(schedule.get("step_mode", 0.0)))
+            extra = jnp.concatenate([f("g_com")[..., None], f("com_xy"), f("p_swing"), mode], axis=-1)
+            com_z = schedule.get("com_z")
+            com_z = None if com_z is None else f("com_z")
+            com_v = schedule.get("com_vxy")
+            com_v = None if com_v is None else f("com_vxy")
+            theta = schedule.get("theta")
+            self._theta_override = None if theta is None else f("theta")
+        param = jnp.concatenate([c[..., 0], c[..., 1], zg[..., 0], zg[..., 1]], axis=-1)   # (n, 4(N+1))
+        ref_block = jnp.concatenate([c, extra], axis=-1)                                     # (n, N+1, 12)
+        return param, ref_block, com_z, com_v
+
+    def run(self, state: WBState, x0, cmd, qpos=None, qvel=None, ground=None, phase="W", schedule=None):
         """One MPC solve. x0: reduced state (n, 13) from process_state; qpos, qvel: (n, 15), (n, 14)
-        measured; ground: (n, 2) ground height under the left / right wheel (contact points)."""
+        measured; ground: (n, 2) ground height under the left / right wheel (contact points);
+        schedule: contact schedule of a step (D-40, mpx.utils.tita_step), None = rolling."""
         cfg = self.config
         x_full = jnp.concatenate([jnp.asarray(qpos), jnp.asarray(qvel)], axis=-1)
         if ground is None:
             ground = jnp.zeros((x_full.shape[0], 2))
         reference, rates = self.reference(x0, cmd, state.ref_rate)
+        sched_param, ref_block, com_z, com_v = self.schedule_arrays(jnp.asarray(ground), schedule)
+        if com_z is not None:
+            reference = reference.at[..., 0].set(com_z)
+        if com_v is not None:       # CoM horizontal velocity of the step's sway (D-41)
+            reference = reference.at[..., 1:3].set(com_v)
+        if self._theta_override is not None:   # heading held during a step sequence (D-42)
+            reference = reference.at[..., 4].set(self._theta_override)
+        reference = jnp.concatenate([reference, ref_block], axis=-1)
         W = jnp.tile(self.weight_vector(), (self.n_env, 1))
         cold = int(np.asarray(state.n_solves)[0]) == 0
-        dist = state.dist if cold else self._observer_jit(state.dist, state.X_plan, state.t_plan, x_full,
-                                                          self._observer_gains())
-        parameter = jnp.concatenate([jnp.asarray(ground), dist], axis=-1)
+        # The yaw-disturbance observer (D-35) models the wheels' scrub friction in rolling; during a
+        # step (single support, impacts) its yaw-rate prediction error is not that, so its estimate
+        # is held until the step ends (wb_step_freeze_dist, D-42).
+        stepping = schedule is not None and (bool(np.any(np.asarray(schedule["c"]) < 0.5))
+                                             or schedule.get("com_vxy") is not None)
+        freeze = stepping and bool(getattr(cfg, "wb_step_freeze_dist", True))
+        dist = state.dist if (cold or freeze) else self._observer_jit(
+            state.dist, state.X_plan, state.t_plan, x_full, self._observer_gains())
+        parameter = jnp.concatenate([jnp.asarray(ground), dist, sched_param], axis=-1)
         if cold:
             X = jnp.broadcast_to(x_full[:, None, :], state.X.shape)
             U = state.U

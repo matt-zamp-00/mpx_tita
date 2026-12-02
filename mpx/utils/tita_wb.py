@@ -52,7 +52,34 @@ WB_WEIGHT_KEYS = (
     "w_f",        # contact forces to m g / 2 each   (6)
     "w_fint",     # internal lateral force: (f_l - f_r)/2 along the axle (1); see D-33
     "w_stab",     # terminal: capture point over the wheel-contact midpoint (2)
+    # Stepping (contact schedule, D-40). Rows gated by the schedule in the reference: zero when
+    # both wheels are in contact and no CoM target is set, so rolling is unchanged.
+    "w_comxy",    # CoM horizontal position to a target (weight shift over the stance wheel) (2)
+    "w_swing",    # swing wheel centre to its swing trajectory (3 per wheel)            (6)
 )
+
+# Contact schedule (D-40). Optional block appended to the OCP parameter, per stage k = 0..N:
+#   parameter = [zg_l, zg_r, dist,  c_l(N+1), c_r(N+1), zg_l(N+1), zg_r(N+1)]
+# c_i in {0, 1}: wheel i in contact (rolling equality) or in swing (f_i = 0); zg_i: ground height
+# under wheel i at that stage (the landing height after a step onto a curb). Without the block
+# (3 entries) both wheels are in contact at every stage with the constant ground height.
+N_REF_BASE = 8
+# Stage reference: [0:8] as before, then the schedule of the cost (the cost has no parameter):
+#   [8:10] c_l, c_r   [10] g_com (gate of the CoM target)   [11:13] CoM xy target
+#   [13:16] left wheel centre target   [16:19] right wheel centre target
+#   [19] step mode: 1 during a whole step sequence (hip-roll / symmetry posture terms off, D-42)
+N_REF = 20
+FORCE_SCALE = 1e-2     # swing equality f_i * FORCE_SCALE = 0: N -> the m/s scale of the rolling rows
+
+
+def schedule_at(parameter, t):
+    """(c (2,), zg (2,), dist (1,)) of stage t from the OCP parameter (D-40)."""
+    n = (parameter.shape[0] - 3) // 4
+    if n == 0:
+        return jnp.ones(2), parameter[0:2], parameter[2:3]
+    c = jnp.stack([parameter[3 + t], parameter[3 + n + t]])
+    zg = jnp.stack([parameter[3 + 2 * n + t], parameter[3 + 3 * n + t]])
+    return c, zg, parameter[2:3]
 
 
 class Model:
@@ -143,29 +170,38 @@ def dynamics(model, dt, x, u, t, parameter=None):
 
 
 def equality(model, dt, T_height, x, u, t, parameter):
-    """Rolling contact after the step (6 rows). parameter[0:2] = ground height under each wheel."""
-    x_next, Jl, Jr, pts = model.step(x, u, dt, parameter[2:3])
+    """6 rows, 3 per wheel. Contact (c = 1): rolling after the step, J_w v+ + height correction = 0;
+    swing (c = 0): f_i = 0 (scaled). Both are 3 rows, so the number of rows and the rank of the
+    input Jacobian stay the same when the schedule changes (D-40)."""
+    c, zg, dist = schedule_at(parameter, t)
+    x_next, Jl, Jr, pts = model.step(x, u, dt, dist)
     v_next = x_next[NQ:]
-    zg = parameter[0:2]
     corr_l = jnp.array([0.0, 0.0, (pts[0][2] - zg[0]) / T_height])
     corr_r = jnp.array([0.0, 0.0, (pts[1][2] - zg[1]) / T_height])
-    return jnp.concatenate([Jl @ v_next + corr_l, Jr @ v_next + corr_r])
+    roll_l, roll_r = Jl @ v_next + corr_l, Jr @ v_next + corr_r
+    sw_l, sw_r = FORCE_SCALE * u[NJ:NJ + 3], FORCE_SCALE * u[NJ + 3:NJ + 6]
+    return jnp.concatenate([jnp.where(c[0] > 0.5, roll_l, sw_l), jnp.where(c[1] > 0.5, roll_r, sw_r)])
 
 
 def inequality(model, mu, fz_min, fz_max, tau_max, q_lo, q_hi, x, u, t, parameter):
     """g(x, u) <= 0, 40 rows. Friction pyramid in each wheel's rolling / axle directions."""
     d = model._data(x[:NQ], x[NQ:])
     _, axles = model.contact_points(d)
+    c, _, _ = schedule_at(parameter, t)
     rows = []
     fs = (u[NJ:NJ + 3], u[NJ + 3:NJ + 6])
-    for f, a in zip(fs, axles):
+    for i, (f, a) in enumerate(zip(fs, axles)):
         n = jnp.array([a[0], a[1], 0.0])
         n = n / jnp.sqrt(jnp.dot(n, n) + 1e-12)              # horizontal axle direction
         tdir = jnp.array([-n[1], n[0], 0.0])                  # horizontal rolling direction
         ft, fn = jnp.dot(f, tdir), jnp.dot(f, n)
-        rows.append(jnp.array([ft - mu * f[2], -ft - mu * f[2], fn - mu * f[2], -fn - mu * f[2]]))
+        cone = jnp.array([ft - mu * f[2], -ft - mu * f[2], fn - mu * f[2], -fn - mu * f[2]])
+        # Swing wheel (f = 0 by the equality): the row is made inactive (-1), as the joint limits at
+        # t = 0, instead of leaving it at 0 <= 0 on the boundary of the barrier (D-40).
+        rows.append(jnp.where(c[i] > 0.5, cone, -jnp.ones(4)))
     fl, fr = fs
-    rows.append(jnp.array([fz_min - fl[2], fz_min - fr[2], fl[2] - fz_max, fr[2] - fz_max]))
+    fz = jnp.array([fz_min - fl[2], fz_min - fr[2], fl[2] - fz_max, fr[2] - fz_max])
+    rows.append(jnp.where(jnp.concatenate([c, c]) > 0.5, fz, -jnp.ones(4)))
     tau = u[:NJ]
     rows.append(tau - tau_max)
     rows.append(-tau - tau_max)
@@ -185,8 +221,16 @@ def _yaw(quat):
 
 def residual(model, N, q_nom, omega0, W, reference, x, u, t):
     """Weighted residual r, cost 0.5 r'r. W: vector of sqrt-weights in WB_WEIGHT_KEYS order.
-    reference[t] = [com_z_ref, vcom_ref (3), theta_ref, omega_ref, c_mid_x, c_mid_y]."""
+    reference[t] = [com_z_ref, vcom_ref (3), theta_ref, omega_ref, c_mid_x, c_mid_y] + the stepping
+    block of N_REF (D-40); a reference of only 8 columns means both wheels in contact."""
     ref = reference[t]
+    if ref.shape[0] < N_REF:
+        ref = jnp.concatenate([ref, jnp.zeros(N_REF - ref.shape[0]).at[0:2].set(1.0)])
+    c = ref[8:10]
+    both = c[0] * c[1]                       # double support
+    g_com = ref[10]
+    step_mode = ref[19]                      # 1 for the whole step sequence, pauses included (D-42)
+    nominal = both * (1.0 - g_com) * (1.0 - step_mode)   # rolling: the posture terms of D-33 apply
     pcom, vcom, d = model.com(x)
     q, v = x[:NQ], x[NQ:]
     quat = q[3:7]
@@ -204,29 +248,44 @@ def residual(model, N, q_nom, omega0, W, reference, x, u, t):
         sw[4] * jnp.array([yaw_err]),
         sw[5] * R[0:2, 2],
         sw[6] * v[3:5],
-        sw[7] * (qj[jnp.array([0, 4])] - q_nom[jnp.array([0, 4])]),
+        # Hip roll to nominal and left-right symmetry: only while rolling. A weight shift needs the
+        # stance hip roll far from nominal and a step is asymmetric (D-40).
+        nominal * sw[7] * (qj[jnp.array([0, 4])] - q_nom[jnp.array([0, 4])]),
         sw[8] * (qj[jnp.array([1, 2, 5, 6])] - q_nom[jnp.array([1, 2, 5, 6])]),
-        sw[9] * (qj[jnp.array([1, 2])] - qj[jnp.array([5, 6])]),
+        nominal * sw[9] * (qj[jnp.array([1, 2])] - qj[jnp.array([5, 6])]),
         sw[10] * dqj[jnp.array(LEG_JOINTS)],
     ])
-    fz0 = model.mass * 9.81 / 2.0
-    f_ref = jnp.array([0.0, 0.0, fz0, 0.0, 0.0, fz0])
+    # Force reference: the weight shared by the wheels in contact (D-40); m g / 2 each when rolling.
+    share = c / jnp.maximum(c[0] + c[1], 1.0)
+    fz = model.mass * 9.81
+    f_ref = jnp.array([0.0, 0.0, fz * share[0], 0.0, 0.0, fz * share[1]])
     # Internal (squeezing) lateral force between the wheels, along the base's lateral axis: it
     # does not move the CoM, so without a cost it is free and the plan holds the legs with ground
     # friction instead of hip torque; MuJoCo's (and the real) contact creeps under a sustained
     # side load and the track drifts (D-33).
     lat = R[:, 1]
     f_int = 0.5 * jnp.dot(u[NJ:NJ + 3] - u[NJ + 3:NJ + 6], lat)
-    r_u = jnp.concatenate([sw[11] * u[:NJ], sw[12] * (u[NJ:] - f_ref), sw[13] * jnp.array([f_int])])
-    # Terminal: capture point of the CoM relative to the wheel-contact midpoint (linear DCM with
-    # the contacts' velocity), as the reduced MPC's terminal condition (D-13). See D-33.
+    r_u = jnp.concatenate([sw[11] * u[:NJ], sw[12] * (u[NJ:] - f_ref), both * sw[13] * jnp.array([f_int])])
+    # Stepping terms (D-40): CoM xy to its target (gated by g_com), swing wheel centre to its
+    # trajectory (gated by 1 - c_i).
     pts, _ = model.contact_points(d)
-    c_mid = 0.5 * (pts[0] + pts[1])
+    centres = [d.xpos[b] for b in model.wheel_ids]
+    r_step = jnp.concatenate([
+        g_com * sw[15] * (pcom[:2] - ref[11:13]),
+        (1.0 - c[0]) * sw[16] * (centres[0] - ref[13:16]),
+        (1.0 - c[1]) * sw[16] * (centres[1] - ref[16:19]),
+    ])
+    # Terminal: capture point of the CoM relative to the support point (linear DCM with the
+    # contacts' velocity), as the reduced MPC's terminal condition (D-13). See D-33. The support
+    # point is the midpoint of the wheels in contact (D-40), or the CoM target during a weight shift.
     vw = model.wheel_centre_velocity(d, v)
-    vc_mid = 0.5 * (vw[0] + vw[1])
-    dcm = (pcom[:2] - c_mid[:2]) + (vcom[:2] - vc_mid[:2]) / omega0
-    r_stage = jnp.concatenate([r_state, r_u, jnp.zeros(2)])
-    r_term = jnp.concatenate([r_state, jnp.zeros(NU + 1), sw[14] * dcm])
+    wsum = jnp.maximum(c[0] + c[1], 1e-6)
+    c_sup = (c[0] * pts[0] + c[1] * pts[1]) / wsum
+    vc_sup = (c[0] * vw[0] + c[1] * vw[1]) / wsum
+    anchor = g_com * ref[11:13] + (1.0 - g_com) * c_sup[:2]
+    dcm = (pcom[:2] - anchor) + (vcom[:2] - vc_sup[:2]) / omega0
+    r_stage = jnp.concatenate([r_state, r_u, r_step, jnp.zeros(2)])
+    r_term = jnp.concatenate([r_state, jnp.zeros(NU + 1), r_step, sw[14] * dcm])
     return jnp.where(t == N, r_term, r_stage)
 
 

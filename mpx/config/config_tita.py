@@ -90,6 +90,8 @@ W_wb = dict(
     w_hiproll=1e2, w_posture=1e0, w_sym=1e2, w_dq=1e0,    # w_dq 0.1 -> 1: wheel rocking, D-36
     w_tau=1e-4, w_f=1e-6, w_fint=1e-2,
     w_stab=1e4,
+    # Stepping (D-40): zero effect while rolling (gated by the contact schedule). Provisional.
+    w_comxy=1e4, w_swing=1e4,
 )
 wb_contact_T = 0.1          # s, time constant of the contact-height correction in the rolling equality
 wb_joint_margin = 0.02      # rad, joint position limits of the MPC = model range shrunk by this
@@ -102,6 +104,8 @@ wb_cold_iterations = 30     # SQP iterations of the first solve after a reset
 wb_dist_gain = 0.2          # observer gain L (fraction of the error corrected per solve)
 wb_dist_inertia = 0.9       # kg m^2, yaw inertia of the robot (config.inertia zz 0.70 + legs/wheels, rounded)
 wb_dist_max = 10.0          # N m, |d| bound
+
+wb_step_freeze_dist = True  # hold the yaw-disturbance estimate during a step (D-42)
 
 PRESETS["wb"] = ["mpc_model=wb", "mpc_solver=ip", "height_reference=command"]
 
