@@ -1,4 +1,5 @@
-"""Weight search for the MPC + WBC (2026-12-01, see D-24 ... D-26 in docs/DECISIONS.md).
+"""Weight search for the MPC + WBC (2026-12-01, see D-24 ... D-26 in docs/DECISIONS.md), and for
+the whole-body MPC (--base preset=wb: W_wb weights and the torque-layer / observer gains, D-36).
 
 The MPC weight matrix and the WBC gains are runtime inputs of the jitted solvers
 (mpc_wrapper_dfcip.run / whole_body_run read config.W_mpc / config.W_wbc at every call), so one
@@ -46,8 +47,33 @@ ABS_VALUES = {
 }
 
 
-def oat_configs(factors):
+# Whole-body MPC (config.mpc_model = "wb", D-31 ... D-36): cost weights (W_wb, a flat dict) and the
+# runtime gains of the torque layer (D-34) and of the disturbance observer (D-35). w_theta is 0 in
+# the base (absolute values below). Gains are grouped: leg joints share kp / kd, the wheels share kd
+# (the wheel kp is 0: the wheel angle is not tracked, D-34).
+OAT_WB = ["w_h", "w_vz", "w_vxy", "w_omega", "w_rp", "w_omega_rp", "w_hiproll", "w_posture", "w_sym",
+          "w_dq", "w_tau", "w_f", "w_fint", "w_stab"]
+OAT_WB_GAINS = ["wb_kp_leg", "wb_kd_leg", "wb_kd_wheel", "wb_dist_gain"]
+ABS_VALUES_WB = {"W_wb.w_theta": [1e0, 1e1, 1e2]}
+LEG, WHEEL = (0, 1, 2, 4, 5, 6), (3, 7)
+WB_GAIN_KEYS = {"wb_kp_leg": ("wb_kp", LEG), "wb_kd_leg": ("wb_kd", LEG), "wb_kd_wheel": ("wb_kd", WHEEL)}
+WB_SCALAR_KEYS = ("wb_dist_gain", "wb_dist_max")
+
+
+def is_wb(cfg):
+    return getattr(cfg, "mpc_model", "dfcip") == "wb"
+
+
+def oat_configs(factors, wb=False):
     cfgs = []
+    if wb:
+        for n in [f"W_wb.{k}" for k in OAT_WB] + OAT_WB_GAINS:
+            for f in factors:
+                cfgs.append((f"{n}*{f:g}", [(n, "*", f)]))
+        for key, values in ABS_VALUES_WB.items():
+            for v in values:
+                cfgs.append((f"{key}={v:g}", [(key, "=", v)]))
+        return cfgs
     for table, names in (("W_mpc", OAT_MPC), ("W_wbc", OAT_WBC)):
         for n in names:
             for f in factors:
@@ -87,9 +113,29 @@ def list_configs(items):
 
 
 def apply_ops(cfg, ops):
-    """Weight changes on top of the base. Only W_mpc.* / W_wbc.* keys: the rest is compiled."""
+    """Weight changes on top of the base. Only W_mpc.* / W_wbc.* keys (reduced MPC + WBC) or
+    W_wb.* and the WB_GAIN_KEYS / WB_SCALAR_KEYS (whole-body MPC): the rest is compiled."""
     applied = {}
     for key, op, val in ops:
+        if key.startswith("W_wb."):
+            name = key[5:]
+            if name not in cfg.W_wb:
+                raise KeyError(f"W_wb has no weight {name}")
+            cfg.W_wb[name] = cfg.W_wb[name] * val if op == "*" else val
+            applied[key] = cfg.W_wb[name]
+            continue
+        if key in WB_GAIN_KEYS:
+            attr, idx = WB_GAIN_KEYS[key]
+            g = list(getattr(cfg, attr))
+            for i in idx:
+                g[i] = g[i] * val if op == "*" else val
+            setattr(cfg, attr, g)
+            applied[key] = g[idx[0]]
+            continue
+        if key in WB_SCALAR_KEYS:
+            setattr(cfg, key, getattr(cfg, key) * val if op == "*" else val)
+            applied[key] = getattr(cfg, key)
+            continue
         table, name = key.split(".", 1)
         if table not in ("W_mpc", "W_wbc"):
             raise KeyError(f"{key}: only weights can change inside a process; put structural keys in --base")
@@ -122,10 +168,11 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     base_applied = be.apply_overrides(be.config, args.base)
-    snapshot = (copy.deepcopy(be.config.W_mpc), copy.deepcopy(be.config.W_wbc))
+    runtime_keys = ("W_mpc", "W_wbc", "W_wb", "wb_kp", "wb_kd") + WB_SCALAR_KEYS
+    snapshot = {k: copy.deepcopy(getattr(be.config, k)) for k in runtime_keys if hasattr(be.config, k)}
 
     if args.mode == "oat":
-        cfgs = oat_configs(args.factors)
+        cfgs = oat_configs(args.factors, wb=is_wb(be.config))
     elif args.mode == "grid":
         cfgs = grid_configs(args.grid)
     elif args.mode == "list":
@@ -143,15 +190,16 @@ def main():
                            mode=args.mode, case_set=args.case_set, factors=args.factors,
                            configs=[(n, ops) for n, ops in cfgs],
                            cases=[(s, n, p.as_dict(), l) for s, n, _, p, l in cases],
-                           W_mpc=snapshot[0], W_wbc=snapshot[1]), f, indent=2, default=str)
+                           runtime_base=snapshot), f, indent=2, default=str)
 
     print(f"shard {args.shard}/{args.nshards}: {len(mine)} configs x {len(cases)} cases", flush=True)
-    mpc = be.mpc_wrapper_dfcip.BatchedMPCControllerWrapper(be.config, n_env=1)
+    mpc = be.make_controller(be.config)
     models = {}
     path = os.path.join(out_dir, f"metrics_shard{args.shard}.csv")
     rows = []
     for name, ops in mine:
-        be.config.W_mpc, be.config.W_wbc = copy.deepcopy(snapshot[0]), copy.deepcopy(snapshot[1])
+        for k, v in snapshot.items():
+            setattr(be.config, k, copy.deepcopy(v))
         applied = apply_ops(be.config, ops)
         tic = time.perf_counter()
         n_fell = 0

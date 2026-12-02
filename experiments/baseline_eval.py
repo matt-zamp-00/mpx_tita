@@ -41,6 +41,7 @@ import numpy as np
 
 import mpx.config.config_tita as config
 import mpx.utils.mpc_wrapper_dfcip as mpc_wrapper_dfcip
+import mpx.utils.mpc_wrapper_tita_wb as mpc_wrapper_tita_wb
 import mpx.utils.sim as sim_utils
 from mpx.examples.mjx_tita import _gather_raw_state, _mpc_due, _reset_to_initial_state
 
@@ -146,7 +147,12 @@ def apply_overrides(cfg, items):
             value = ast.literal_eval(raw)
         except (ValueError, SyntaxError):
             value = raw
-        if key.startswith(("W_mpc.", "W_wbc.")):
+        if key.startswith("W_wb."):          # whole-body MPC weights: a flat dict (D-36)
+            name = key[5:]
+            if name not in cfg.W_wb:
+                raise KeyError(f"--set: W_wb has no weight {name}")
+            cfg.W_wb[name] = value
+        elif key.startswith(("W_mpc.", "W_wbc.")):
             table, name = key.split(".", 1)
             for phase in getattr(cfg, table).values():
                 if name in phase["weights"]:
@@ -161,6 +167,17 @@ def apply_overrides(cfg, items):
             setattr(cfg, key, value)
         applied[key] = value
     return applied
+
+
+def make_controller(cfg, n_env=1):
+    """The controller selected by cfg.mpc_model: "dfcip" (reduced MPC + WBC, the baseline) or "wb"
+    (whole-body MPC). See D-31 in docs/DECISIONS.md."""
+    kind = getattr(cfg, "mpc_model", "dfcip")
+    if kind == "dfcip":
+        return mpc_wrapper_dfcip.BatchedMPCControllerWrapper(cfg, n_env=n_env)
+    if kind == "wb":
+        return mpc_wrapper_tita_wb.WholeBodyMPCWrapper(cfg, n_env=n_env)
+    raise ValueError(f"unknown mpc_model {kind}")
 
 
 def rmse(x):
@@ -243,7 +260,15 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
 
         if mpc_due:
             tic = time.perf_counter()
-            mpc_state, _ = mpc.run(mpc_state, x0[None, :], jnp.asarray(cmd)[None, :])
+            if getattr(mpc, "needs_full_state", False):
+                # Whole-body MPC: measured qpos/qvel and the ground height under each wheel
+                # (contact points of the state estimate). See D-31 in docs/DECISIONS.md.
+                mpc_state, _ = mpc.run(mpc_state, x0[None, :], jnp.asarray(cmd)[None, :],
+                                       qpos=jnp.asarray(data.qpos.copy())[None, :],
+                                       qvel=jnp.asarray(data.qvel.copy())[None, :],
+                                       ground=jnp.asarray([[tita_state[8], tita_state[11]]]))
+            else:
+                mpc_state, _ = mpc.run(mpc_state, x0[None, :], jnp.asarray(cmd)[None, :])
             jax.block_until_ready(mpc_state.sol.a)
             mpc_ms.append(1e3 * (time.perf_counter() - tic))
             prof = np.asarray(mpc_state.ref_rate[0])
@@ -354,7 +379,7 @@ def main():
               "from the recorded commit alone.")
 
     print("Building and compiling the MPC + WBC (first run can take minutes)...")
-    mpc = mpc_wrapper_dfcip.BatchedMPCControllerWrapper(config, n_env=1)
+    mpc = make_controller(config)
 
     rows = []
     for scene in args.scenes:

@@ -168,7 +168,7 @@ def main():
               "from the recorded commit alone.")
 
     print("Building and compiling the MPC + WBC...")
-    mpc = be.mpc_wrapper_dfcip.BatchedMPCControllerWrapper(be.config, n_env=1)
+    mpc = be.make_controller(be.config)
     rows, summary = (mode_sweep if args.mode == "sweep" else mode_random)(args, mpc)
 
     be.write_csv(os.path.join(out_dir, "metrics.csv"), rows)

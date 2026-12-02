@@ -93,7 +93,7 @@ def main():
         importlib.reload(be.config)
         overrides = VARIANTS.get(name, []) + args.set
         be.apply_overrides(be.config, overrides)
-        mpc = be.mpc_wrapper_dfcip.BatchedMPCControllerWrapper(be.config, n_env=1)
+        mpc = be.make_controller(be.config)
         cells, mpc_ms, wbc_ms = [], [], []
         for scene, scenario, pert, label in cases:
             if scene not in models:

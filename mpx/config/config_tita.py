@@ -77,6 +77,34 @@ PRESETS = {
                           "W_mpc.w_omega=500", "W_mpc.w_pcomz=2e5"],
 }
 
+# ---------------------------------------------------------------------------------------------
+# MPC prediction model. "dfcip" = reduced model (point-mass CoM + unicycle contacts) with the WBC
+# (mpc_wrapper_dfcip, the baseline); "wb" = whole-body MPC (full multibody dynamics with rolling
+# wheel contacts, mpx/utils/tita_wb.py, mpc_wrapper_tita_wb) that outputs the joint torques itself.
+# See D-31 ... D-34 in docs/DECISIONS.md (thesis repo).
+mpc_model = "dfcip"
+# Whole-body MPC ("wb" only). Cost weights (tita_wb.WB_WEIGHT_KEYS); D-33, D-36, tuned in D-37.
+W_wb = dict(
+    w_h=2e4, w_vz=1e1, w_vxy=3e2, w_omega=5e1, w_theta=0e0,
+    w_rp=1e3, w_omega_rp=1e1,
+    w_hiproll=1e2, w_posture=1e0, w_sym=1e2, w_dq=1e0,    # w_dq 0.1 -> 1: wheel rocking, D-36
+    w_tau=1e-4, w_f=1e-6, w_fint=1e-2,
+    w_stab=1e4,
+)
+wb_contact_T = 0.1          # s, time constant of the contact-height correction in the rolling equality
+wb_joint_margin = 0.02      # rad, joint position limits of the MPC = model range shrunk by this
+wb_tau_max = [100.0] * 8    # N m, |tau| bound (tita.xml actuator ctrlrange / forcerange)
+wb_kp = [40.0, 40.0, 40.0, 0.0, 40.0, 40.0, 40.0, 0.0]   # N m/rad, joint PD to the plan (D-34)
+wb_kd = [2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0]          # N m s/rad
+wb_cold_iterations = 30     # SQP iterations of the first solve after a reset
+# Offset-free MPC (D-35): disturbance moment about the base yaw axis (wheel scrub), estimated from
+# the yaw-rate prediction error. Provisional values.
+wb_dist_gain = 0.2          # observer gain L (fraction of the error corrected per solve)
+wb_dist_inertia = 0.9       # kg m^2, yaw inertia of the robot (config.inertia zz 0.70 + legs/wheels, rounded)
+wb_dist_max = 10.0          # N m, |d| bound
+
+PRESETS["wb"] = ["mpc_model=wb", "mpc_solver=ip", "height_reference=command"]
+
 dt_sim = 1.0 / simulation_frequency
 dt_wbc = 1.0 / whole_body_frequency
 mpc_period_steps = simulation_frequency / mpc_frequency
