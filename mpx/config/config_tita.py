@@ -104,6 +104,9 @@ wb_dist_inertia = 0.9       # kg m^2, yaw inertia of the robot (config.inertia z
 wb_dist_max = 10.0          # N m, |d| bound
 
 PRESETS["wb"] = ["mpc_model=wb", "mpc_solver=ip", "height_reference=command"]
+# wb + the tuned weights of the grid (D-38): best tracking (held-out J_track 0.68 vs 0.93 for wb), but
+# v2 177/190 vs 182 for wb (2 fixed / 7 broken, p = 0.18), so wb stays the default. See D-39.
+PRESETS["wb_tracking"] = PRESETS["wb"] + ["W_wb.w_h=6e5", "wb_dist_gain=0.6", "W_wb.w_dq=1"]
 
 dt_sim = 1.0 / simulation_frequency
 dt_wbc = 1.0 / whole_body_frequency
