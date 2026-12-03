@@ -14,6 +14,19 @@ Score of a configuration k (lexicographic, smaller is better):
 A fallen tracking case gets the error of the worst configuration on that case (cut-short RMSE is
 not comparable), so falls are also penalised in J.
 
+J2 (2026-12-03, see D-44 in docs/DECISIONS.md): absolute, command-normalised tracking error.
+  J2_cmd = mean over the axes a in (v, w, h) of
+             sqrt(sum_c RMSE_a,c^2) / sqrt(sum_c RMS_c(cmd_a - idle_a)^2),
+           i.e. the pooled RMSE of the robot divided by the pooled RMSE of a robot that ignores
+           the command (stands still at the nominal height: idle = 0, 0, H0). 0 = perfect,
+           1 = as bad as not moving. Every case has equal weight.
+  J2_ctl = the same with v and w measured against the shaped profile (controller error only).
+  Differences from J_track: the normaliser does not depend on a reference configuration (scores
+  are comparable across runs and sets), and an axis counts in proportion to how much motion was
+  commanded on it, so a 1 mm height error with ~30 mm of commanded height motion no longer weighs
+  as much as the speed error. With --ref, the J2 difference to the reference gets a 95 % paired
+  bootstrap interval over the cases (j2_lo / j2_hi).
+
 Usage:  pixi run python experiments/analyze_search.py <out-dir> [<out-dir> ...] [--ref base] [--plot]
 Several directories (one per structure): configs are named "<dir>/<config>", e.g. --ref S00_baseline/base.
 Writes <first out-dir or --out>/summary.csv (and sensitivity.png with --plot).
@@ -29,6 +42,22 @@ import numpy as np
 
 AXES_CMD = ("rmse_v", "rmse_w", "rmse_h")
 AXES_CTRL = ("rmse_v_prof", "rmse_w_prof", "rmse_h")
+
+
+def command_ms(scenario, dt=0.01):
+    """Mean square of the command about the idle command (0 m/s, 0 rad/s, H0), axes (v, w, h),
+    for a trajectory of tracking_scenarios (TUNING_TRAJ / HELDOUT_TRAJ). See D-44."""
+    import tracking_scenarios as ts
+    sc = {**ts.TUNING_TRAJ, **ts.HELDOUT_TRAJ}[scenario]
+    c = np.array([sc["command"](t) for t in np.arange(0.0, sc["duration"], dt)])
+    return np.array([np.mean(c[:, 0] ** 2), np.mean(c[:, 2] ** 2), np.mean((c[:, 3] - ts.H0) ** 2)])
+
+
+def j2(E, MS):
+    """E[..., c, a] RMSE per case and axis, MS[c, a] command mean squares -> J2 and per-axis ratios."""
+    with np.errstate(divide="ignore", invalid="ignore"):
+        n = np.sqrt(np.sum(E ** 2, axis=-2)) / np.sqrt(np.sum(MS, axis=0))
+    return n.mean(axis=-1), n
 
 
 def load(dirs):
@@ -71,10 +100,21 @@ def score(rows, ref="base", exclude=None):
         E = np.where(F[..., None], worst[None], E)
         iref = configs.index(ref)
         s = np.nanmean(E[iref], axis=0)
-        return np.nanmean(np.nanmean(E / s, axis=2), axis=1), np.nanmean(E, axis=1), s
+        return np.nanmean(np.nanmean(E / s, axis=2), axis=1), np.nanmean(E, axis=1), s, E
 
-    J_track, mean_cmd, s_cmd = table(AXES_CMD)
-    J_ctrl, mean_ctrl, s_ctrl = table(AXES_CTRL)
+    J_track, mean_cmd, s_cmd, E_cmd = table(AXES_CMD)
+    J_ctrl, mean_ctrl, s_ctrl, E_ctrl = table(AXES_CTRL)
+    # J2 (D-44); configurations with a missing case get NaN
+    MS = np.array([command_ms(c[1]) for c in track_cases])
+    J2_cmd, N2_cmd = j2(E_cmd, MS)
+    J2_ctl, _ = j2(E_ctrl, MS)
+    iref = configs.index(ref)
+    rng = np.random.default_rng(0)
+    boot = rng.integers(0, len(track_cases), (3000, len(track_cases)))
+    # a resample without commanded motion on some axis has no J2 (0/0): drawn again until 1000 are valid
+    boot = np.array([b for b in boot if np.all(MS[b].sum(axis=0) > 0)][:1000])
+    d_boot = np.array([j2(E_cmd[:, b], MS[b])[0] - j2(E_cmd[iref, b], MS[b])[0] for b in boot])
+    j2_lo, j2_hi = np.percentile(d_boot, [2.5, 97.5], axis=0)
     out = []
     for i, k in enumerate(configs):
         mine = [r for r in rows if r["config"] == k]
@@ -85,6 +125,8 @@ def score(rows, ref="base", exclude=None):
             falls_excluded=sum(r["fell"] == "True" and bool(exclude and re.search(exclude, r["case"])) for r in mine),
             falls_track=sum(r["fell"] == "True" and is_track(r["case"]) for r in mine),
             J_track=J_track[i], J_ctrl=J_ctrl[i],
+            J2_cmd=J2_cmd[i], J2_ctl=J2_ctl[i], n2_v=N2_cmd[i, 0], n2_w=N2_cmd[i, 1], n2_h=N2_cmd[i, 2],
+            j2_lo=j2_lo[i], j2_hi=j2_hi[i],
             rmse_v=mean_cmd[i, 0], rmse_w=mean_cmd[i, 1], rmse_h=mean_cmd[i, 2],
             rmse_v_prof=mean_ctrl[i, 0], rmse_w_prof=mean_ctrl[i, 1],
             max_tilt=f("max_tilt_deg"), energy=f("energy_J"), peak_tau=f("peak_abs_tau"),
@@ -110,6 +152,8 @@ def main():
     ap.add_argument("--ref", default="base")
     ap.add_argument("--plot", action="store_true")
     ap.add_argument("--top", type=int, default=25)
+    ap.add_argument("--rank", default="J2_cmd", choices=["J2_cmd", "J2_ctl", "J_track"],
+                    help="second ranking key after the falls (D-44; J_track was the key of D-25 ... D-39)")
     ap.add_argument("--exclude", default="150",
                     help="regex of case labels whose falls are reported (falls_excluded) but not ranked: "
                          "the 150 N pushes, outside the envelope and chaotic (D-25)")
@@ -132,11 +176,13 @@ def main():
     noise = [s for s in summary if s["config"].startswith(args.ref)]
     if len(noise) > 1:
         print("repeat of the reference: " + ", ".join(f"{s['config']} J {s['J_track']:.4f} falls {s['falls']}" for s in noise))
-    print(f"\n{'config':34s} {'falls':>5s} {'J_trk':>6s} {'J_ctl':>6s} {'v':>6s} {'w':>6s} {'h mm':>5s} "
+    print(f"\n{'config':34s} {'falls':>5s} {'J2cmd':>6s} {'dJ2 95% CI':>16s} {'J2ctl':>6s} {'J_trk':>6s} {'J_ctl':>6s} "
+          f"{'v':>6s} {'w':>6s} {'h mm':>5s} "
           f"{'v_pr':>6s} {'w_pr':>6s} {'tilt':>5s} {'E J':>5s} {'mpc':>5s}")
-    ranked = sorted(summary, key=lambda s: (s["falls"], s["J_track"]))
+    ranked = sorted(summary, key=lambda s: (s["falls"], s[args.rank]))
     for s in ranked[:args.top]:
-        print(f"{s['config'][:34]:34s} {s['falls']:5d} {s['J_track']:6.3f} {s['J_ctrl']:6.3f} {s['rmse_v']:6.3f} "
+        print(f"{s['config'][:34]:34s} {s['falls']:5d} {s['J2_cmd']:6.3f} [{s['j2_lo']:+.3f},{s['j2_hi']:+.3f}] "
+              f"{s['J2_ctl']:6.3f} {s['J_track']:6.3f} {s['J_ctrl']:6.3f} {s['rmse_v']:6.3f} "
               f"{s['rmse_w']:6.3f} {1e3 * s['rmse_h']:5.1f} {s['rmse_v_prof']:6.3f} {s['rmse_w_prof']:6.3f} "
               f"{s['max_tilt']:5.1f} {s['energy']:5.0f} {s['mpc_ms']:5.1f}")
 
