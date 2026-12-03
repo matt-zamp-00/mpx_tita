@@ -7,7 +7,7 @@ Scenarios (robot standing still at the start, command speed 0 unless stated):
   curb       a curb of height --h ahead (edge at x = --edge): both wheels step up onto it (M4)
 
 The terrain height under each wheel is privileged information read from the simulator (a ray cast
-down from the wheel centre against the terrain geoms only), see D-41. Contact with the terrain is
+down from the wheel centre against the terrain geoms only), see D-40. Contact with the terrain is
 read from MuJoCo's contact list for the logs (lift-off and touchdown times).
 
 Usage (from the repository root):
@@ -28,7 +28,9 @@ import baseline_eval as be
 import mpx.utils.tita_step as ts
 
 FALL_TILT_RAD = be.FALL_TILT_RAD
-WBT = ["preset=wb", "W_wb.w_h=600000", "wb_dist_gain=0.6", "W_wb.w_dq=1"]    # D-38 candidate
+# Base of the stepping experiments: the validated whole-body preset (D-39) with the heading held
+# during a step sequence (D-42).
+STEP_BASE = ["preset=wb", "W_wb.w_theta=1e3"]
 
 
 def wheel_geometry(model, data, wheel_ids, r):
@@ -44,7 +46,7 @@ def wheel_geometry(model, data, wheel_ids, r):
 
 def terrain_height(model, data, xy, z_from):
     """Height of the terrain (geom group 0: floor and steps; the robot's geoms are group 1 / 2)
-    below (x, y), by a ray cast down from z_from. Privileged information (D-41)."""
+    below (x, y), by a ray cast down from z_from. Privileged information (D-40)."""
     geomid = np.zeros(1, dtype=np.int32)
     groups = np.array([1, 0, 0, 0, 0, 0], dtype=np.uint8)
     pnt = np.array([xy[0], xy[1], z_from], dtype=float)
@@ -91,6 +93,8 @@ def build_plan(args, cfg, meas0):
     pl = ts.StepPlanner(cfg.N, cfg.dt_mpc, cfg.wheel_radius, be.H0, k_cp=args.k_cp, steps=steps)
     pl.step_mode = not args.no_step_mode
     pl.touchdown_depth = args.td_depth
+    pl.settle = args.settle
+    pl.pos_hold_max = args.pos_hold
     return pl
 
 
@@ -116,10 +120,11 @@ def run(args, mpc, cfg):
                        yaw=float(np.arctan2(R[1, 0], R[0, 0])))
 
     planner = build_plan(args, cfg, measure())
+    base_kp = list(cfg.wb_kp)
     mpc_state = mpc.reset()
     theta_prev = 0.0
     tau = np.zeros(model.nu)
-    log = {k: [] for k in ("t", "yaw", "c_plan", "on", "centre_z", "contact_xy", "com", "tilt", "ground", "tau", "mpc_ms")}
+    log = {k: [] for k in ("t", "yaw", "c_plan", "on", "centre_z", "contact_xy", "com", "tilt", "ground", "tau", "mpc_ms", "dist", "wz")}
     fell_at = None
     cmd = np.array([args.v, 0.0, 0.0, be.H0])
     last_sched = None
@@ -146,6 +151,16 @@ def run(args, mpc, cfg):
             jax.block_until_ready(mpc_state.X_plan)
             log["mpc_ms"].append(1e3 * (time.perf_counter() - tic))
         if wbc_due:
+            # Swing-leg PD gains (experiment, D-42/D-43): the plan's joint trajectory of the leg in
+            # the air is tracked with kp * swing_kp_scale (the gains are runtime inputs of the PD layer).
+            if args.swing_kp_scale != 1.0:
+                kp = list(base_kp)
+                if last_sched is not None:
+                    for i, leg in enumerate(((0, 1, 2), (4, 5, 6))):
+                        if last_sched["c"][0][i] < 0.5:
+                            for j in leg:
+                                kp[j] = base_kp[j] * args.swing_kp_scale
+                cfg.wb_kp = kp
             mpc_state, tau_j, *_ = mpc.whole_body_run(
                 mpc_state, x0, jnp.asarray(data.qpos.copy())[None, :], jnp.asarray(data.qvel.copy())[None, :])
             tau = np.asarray(tau_j[0])
@@ -162,12 +177,15 @@ def run(args, mpc, cfg):
             log["tilt"].append(tilt)
             log["ground"].append(meas.ground.tolist())
             log["tau"].append(tau.tolist())
+            log["dist"].append(float(np.asarray(mpc_state.dist)[0, 0]))
+            log["wz"].append(float(data.qvel[5]))
             com_h = meas.com[2] - float(np.mean(meas.ground))
             if not np.all(np.isfinite(tau)) or tilt > FALL_TILT_RAD or com_h < be.FALL_COM_HEIGHT:
                 fell_at = t
                 break
         data.ctrl[:] = tau
         mujoco.mj_step(model, data)
+    cfg.wb_kp = base_kp
     return summarize(args, log, fell_at, planner), log
 
 
@@ -213,6 +231,24 @@ def summarize(args, log, fell_at, planner):
                yaw_drift_deg=float(np.degrees(np.max(np.abs(np.unwrap(log["yaw"]))))),
                width_end=float(np.linalg.norm(xy[-1, :2] - xy[-1, 2:])),
                n_steps_done=int(sum(1 for st in planner.steps if st.t1 <= (t[-1] if len(t) else 0))))
+    # Stepping score (D-47): the sequence window [first t0, last t1] and the window after it are
+    # judged separately, so a spin after the last step is not mixed with the drift during the steps.
+    if planner.steps and len(t):
+        t_a, t_b = planner.steps[0].t0, max(st.t1 for st in planner.steps)
+        yaw = np.unwrap(np.array(log["yaw"]))
+        seq, post = (t >= t_a) & (t < t_b), t >= t_b
+        i_a = int(np.argmax(t >= t_a))
+        out["n_steps_planned"] = len(planner.steps)
+        out["yaw_seq_deg"] = float(np.degrees(np.max(np.abs(yaw[seq] - yaw[i_a])))) if seq.any() else None
+        out["yaw_post_deg"] = float(np.degrees(np.max(np.abs(yaw[post] - yaw[post][0])))) if post.any() else None
+        out["wz_post_max"] = float(np.max(np.abs(np.array(log["wz"])[post]))) if post.any() else None
+        i_b = int(np.argmax(post)) if post.any() else len(t) - 1
+        out["com_drift_m"] = float(np.linalg.norm(com[i_b, :2] - com[i_a, :2]))
+        errs = [sw["land_err"] for sw in swings if sw["land_err"] is not None]
+        out["land_err_rms"] = float(np.sqrt(np.mean(np.square(errs)))) if errs else None
+        out["completed"] = bool(fell_at is None and out["n_steps_done"] == len(planner.steps))
+        # settled: after the sequence, both wheels down and the yaw rate below 0.3 rad/s
+        out["settled"] = bool(out["completed"] and on[-1].all() and (out["wz_post_max"] or 0.0) < 0.3)
     if args.scenario == "curb":
         out["on_curb"] = [bool(g > 0.5 * args.h) for g in gr[-1]]
     return out
@@ -237,12 +273,15 @@ def main():
     p.add_argument("--v", type=float, default=0.0)
     p.add_argument("--schedule_in_roll", action="store_true")
     p.add_argument("--no_step_mode", action="store_true")
+    p.add_argument("--swing_kp_scale", type=float, default=1.0)
     p.add_argument("--td_depth", type=float, default=0.01)
     p.add_argument("--no_comz", action="store_true", help="keep the reference generator's CoM height")
+    p.add_argument("--pos_hold", type=float, default=0.0, help="max fore-aft wheel offset of the position hold, m (D-48)")
+    p.add_argument("--settle", type=float, default=1.0, help="settle phase after the last step, s (D-46)")
     p.add_argument("--out", default=None)
     p.add_argument("--variants", default=None, help="json list of {name, set, args} run in one process")
     args = p.parse_args()
-    be.apply_overrides(be.config, WBT + args.set)
+    be.apply_overrides(be.config, STEP_BASE + args.set)
     os.chdir(be.repo_root)
     cfg = be.config
     tic = time.time()
@@ -256,7 +295,7 @@ def main():
         be.apply_overrides(cfg, var.get("set", []))       # runtime weights / gains only
         a = argparse.Namespace(**{**vars(args), **var.get("args", {})})
         if a.duration is None:
-            a.duration = {"roll": 6.0, "lift": 4.0, "march": 2.5 + (a.t_shift + a.t_swing + a.t_unshift + a.pause) * a.steps,
+            a.duration = {"roll": 6.0, "lift": 4.0, "march": 2.5 + (a.t_shift + a.t_swing + a.t_unshift + a.pause) * a.steps + a.settle + 1.5,
                           "curb": 6.0}[a.scenario]
         tic = time.time()
         res, log = run(a, mpc, cfg)

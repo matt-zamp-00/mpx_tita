@@ -234,7 +234,8 @@ class WholeBodyMPCWrapper:
         # step (single support, impacts) its yaw-rate prediction error is not that, so its estimate
         # is held until the step ends (wb_step_freeze_dist, D-42).
         stepping = schedule is not None and (bool(np.any(np.asarray(schedule["c"]) < 0.5))
-                                             or schedule.get("com_vxy") is not None)
+                                             or schedule.get("com_vxy") is not None
+                                             or float(schedule.get("step_mode", 0.0)) > 0.0)
         freeze = stepping and bool(getattr(cfg, "wb_step_freeze_dist", True))
         dist = state.dist if (cold or freeze) else self._observer_jit(
             state.dist, state.X_plan, state.t_plan, x_full, self._observer_gains())

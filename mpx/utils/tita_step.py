@@ -98,6 +98,14 @@ class StepPlanner:
         self.heading = None                        # heading held during the step sequence (D-42)
         self.step_mode = True                      # posture terms off during the sequence (D-42)
         self.touchdown_depth = 0.01                # swing target ends this far below the ground (D-42)
+        # Settle phase after the last step (D-46): heading hold and observer freeze continue, and the
+        # posture terms come back linearly (step_mode 1 -> 0) over this time. 0 = old behaviour.
+        self.settle = 1.0
+        # Position hold of a step sequence (D-48): the landing point is moved along the forward axis
+        # so that the new support midpoint returns to the midpoint at the start of the sequence; the
+        # fore-aft offset between the two wheels is capped at this value (m). 0 = off.
+        self.pos_hold_max = 0.0
+        self.anchor = None
 
     # ---------------------------------------------------------------------------------------------
     def _frame(self, st, t_now, meas):
@@ -119,7 +127,14 @@ class StepPlanner:
         # not accumulate over several steps (landing back on the lift-off point lets both drift).
         lat_axis = np.array([-np.sin(meas.yaw), np.cos(meas.yaw)])
         side = np.sign(np.dot(W - S, lat_axis)) or 1.0
-        lat = dict(S=S, W=W, n=n, W_nom=S + side * self.track_width * lat_axis, f=f, f0=float(np.dot(com0 - S, f)), e_a=e_a, e0=e0,
+        W_nom = S + side * self.track_width * lat_axis
+        if self.anchor is None:
+            self.anchor = dict(mid=0.5 * (S + W), fwd=np.array([np.cos(meas.yaw), np.sin(meas.yaw)]))
+        if self.pos_hold_max > 0.0 and st.land_xy is None:     # D-48
+            fa = self.anchor["fwd"]
+            skew = np.clip(2.0 * float(np.dot(self.anchor["mid"] - S, fa)), -self.pos_hold_max, self.pos_hold_max)
+            W_nom = W_nom + skew * fa
+        lat = dict(S=S, W=W, n=n, W_nom=W_nom, f=f, f0=float(np.dot(com0 - S, f)), e_a=e_a, e0=e0,
                    de0=-e0 * w * np.tanh(w * T / 2), e_min=e0 / np.cosh(w * T / 2),
                    lift=meas.centres[1 - st.stance].copy(), lift_ground=float(meas.ground[1 - st.stance]),
                    stance_ground=float(meas.ground[st.stance]))
@@ -177,16 +192,21 @@ class StepPlanner:
             else:
                 e, de = hermite(lat["e_a"], 0.0, lat["e0"], lat["de0"], t_acc, tau - t_hold)
             fw, dfw = lat["f0"], 0.0
-        elif ph == "swing":
+        # Forward (along f): from the start to the new contact midpoint over the swing and the
+        # double support after it. A forward target held during the swing made the MPC roll the
+        # stance wheel backwards to compensate the swing leg's mass moving forward (curb step, D-43).
+        mid = 0.5 * (S + land_xy)
+        f_mid = float(np.dot(mid - S, f))
+        T_f = st.t_swing + st.t_unshift
+        if ph == "swing":
             x = w * (tau - st.t_swing / 2)
             e, de = lat["e_min"] * np.cosh(x), lat["e_min"] * w * np.sinh(x)
-            fw, dfw = lat["f0"], 0.0
+            fw, dfw = hermite(lat["f0"], 0.0, f_mid, 0.0, T_f, tau)
         else:
-            mid = 0.5 * (S + land_xy)
             e_mid = float(np.dot(mid - S, n))
             t_dec = min(2.0 * abs(e_mid - lat["e0"]) / max(abs(lat["de0"]), 1e-6), st.t_unshift)
             e, de = hermite(lat["e0"], -lat["de0"], e_mid, 0.0, t_dec, tau) if tau < t_dec else (e_mid, 0.0)
-            fw, dfw = hermite(lat["f0"], 0.0, float(np.dot(mid - S, f)), 0.0, st.t_unshift, tau)
+            fw, dfw = hermite(lat["f0"], 0.0, f_mid, 0.0, T_f, st.t_swing + tau)
         return S + e * n + fw * f, de * n + dfw * f
 
     # ---------------------------------------------------------------------------------------------
@@ -229,10 +249,15 @@ class StepPlanner:
         # so a yaw drift of a step is corrected (D-42).
         if self.heading is None:
             self.heading = meas.yaw
-        in_sequence = bool(self.steps) and not self.done(t_now) and t_now >= self.steps[0].t0 - self.N * self.dt
+        started = bool(self.steps) and t_now >= self.steps[0].t0 - self.N * self.dt
+        t_end = max(st.t1 for st in self.steps) if self.steps else 0.0
+        in_sequence = started and t_now < t_end
+        mode = float(in_sequence)
+        if started and self.settle > 0.0 and t_end <= t_now < t_end + self.settle:   # D-46
+            in_sequence, mode = True, 1.0 - (t_now - t_end) / self.settle
         theta = np.full(N1, self.heading) if in_sequence else None
         return dict(c=c, zg=zg, g_com=g_com, com_xy=com_xy, com_vxy=com_v if active else None,
-                    p_swing=p_sw, com_z=com_z, theta=theta, step_mode=float(in_sequence and self.step_mode))
+                    p_swing=p_sw, com_z=com_z, theta=theta, step_mode=mode * float(self.step_mode))
 
 
 # -------------------------------------------------------------------------------------------------
