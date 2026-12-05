@@ -53,6 +53,7 @@ class Meas:
     com: np.ndarray                # (3,) CoM position
     vcom: np.ndarray               # (3,) CoM velocity
     yaw: float = 0.0               # base heading (rad)
+    on: tuple = (True, True)       # wheel touches the ground
 
 
 @dataclass
@@ -66,6 +67,9 @@ class Step:
     apex: float = 0.05             # wheel clearance above max(lift-off, landing ground) (m)
     land_xy: tuple = None          # landing contact point (world xy); None = lift-off point
     land_z: float = None           # ground at the landing point; None = lift-off ground
+    v_fwd: float = 0.0             # forward CoM speed at lift-off and during the swing (m/s), see D-58
+    com_end: tuple = None          # CoM xy at the end of the step (forward part used); None = new contact midpoint
+    xy_window: tuple = None        # swing fractions of the horizontal motion; None = StepPlanner.xy_window (D-63)
     latch: dict = field(default_factory=dict)
     land: dict = field(default_factory=dict)   # current landing estimate (capture-point correction)
 
@@ -101,11 +105,25 @@ class StepPlanner:
         # Settle phase after the last step (D-46): heading hold and observer freeze continue, and the
         # posture terms come back linearly (step_mode 1 -> 0) over this time. 0 = old behaviour.
         self.settle = 1.0
+        # Swing fractions over which the wheel moves horizontally. (0.4, 0.85) = only once it is at its
+        # top height, so it cannot reach a curb edge on the way up (D-61).
+        self.xy_window = (0.15, 0.8)
         # Position hold of a step sequence (D-48): the landing point is moved along the forward axis
         # so that the new support midpoint returns to the midpoint at the start of the sequence; the
         # fore-aft offset between the two wheels is capped at this value (m). 0 = off.
         self.pos_hold_max = 0.0
         self.anchor = None
+        # Staggered stance (D-53): with one wheel ahead of the other (a step onto a curb), hold both
+        # wheels where they are in double support, and bring the CoM over the stance wheel before the
+        # other one lifts. Active only if the wheels are more than min_split apart fore-aft.
+        self.split_hold = False
+        self.min_split = 0.08
+        self.held = None
+        # Position hold between steps and after the last one (D-58): CoM target over the midpoint of the
+        # support where the last step landed. Without it the robot only holds zero speed, and drifts off a curb.
+        self.pause_hold = False
+        self.hold_xy = None
+        self.open_end = False          # stay in the sequence after the last step (one wheel on a curb, D-59)
 
     # ---------------------------------------------------------------------------------------------
     def _frame(self, st, t_now, meas):
@@ -116,8 +134,14 @@ class StepPlanner:
         W = meas.contacts[1 - st.stance, :2].copy()
         n = (W - S) / np.linalg.norm(W - S)
         f = np.array([-n[1], n[0]])
-        if np.dot(f, [1.0, 0.0]) < 0:        # forward axis pointing along +x of the start heading
+        if np.dot(f, [np.cos(meas.yaw), np.sin(meas.yaw)]) < 0:   # forward axis along the heading
             f = -f
+        fwd = np.array([np.cos(meas.yaw), np.sin(meas.yaw)])
+        if abs(float(np.dot(W - S, fwd))) > self.min_split:
+            # Staggered stance (D-53, D-59): the line between the contacts is diagonal, but the wheels roll
+            # along the heading; sway along the base's lateral axis, forward along the heading.
+            f, lat_n = fwd, np.array([-fwd[1], fwd[0]])
+            n = lat_n * (np.sign(np.dot(W - S, lat_n)) or 1.0)
         com0 = meas.com[:2].copy()
         e_a = float(np.dot(com0 - S, n))
         e0 = e_a - st.shift_y
@@ -176,7 +200,8 @@ class StepPlanner:
             z = z_top
         else:
             z = z_top + (p1[2] - z_top) * smooth((s - 0.6) / 0.4)
-        xy = p0[:2] + (p1[:2] - p0[:2]) * smooth((s - 0.15) / 0.65)
+        a, b = st.xy_window or self.xy_window
+        xy = p0[:2] + (p1[:2] - p0[:2]) * smooth((s - a) / (b - a))
         return np.array([xy[0], xy[1], z])
 
     def _com(self, st, lat, ph, tau, land_xy):
@@ -185,28 +210,38 @@ class StepPlanner:
         # Double-support parts at constant lateral acceleration (Hermite of duration 2 de / v, which is
         # p0 + dp s^2), so the CoM never moves the wrong way; the rest of the phase holds still.
         t_acc = min(2.0 * abs(lat["e_a"] - lat["e0"]) / max(abs(lat["de0"]), 1e-6), st.t_shift, st.t_unshift)
+        # Staggered stance: over the stance wheel at lift-off, or it has to roll back under the CoM.
+        f_lift = 0.0 if self.split_hold and abs(float(np.dot(lat["W"] - S, f))) > self.min_split else lat["f0"]
         if ph == "shift":
             t_hold = st.t_shift - t_acc
             if tau < t_hold:
                 e, de = lat["e_a"], 0.0
             else:
                 e, de = hermite(lat["e_a"], 0.0, lat["e0"], lat["de0"], t_acc, tau - t_hold)
-            fw, dfw = lat["f0"], 0.0
+            if st.v_fwd:         # run-up over the last t_up of the shift: the front wheel need not roll back under the CoM
+                t_up = min(st.v_fwd / 2.0, st.t_shift)
+                s_ = max(tau - (st.t_shift - t_up), 0.0)
+                fw, dfw = f_lift + 0.5 * st.v_fwd / t_up * s_**2, st.v_fwd / t_up * s_
+            else:
+                fw, dfw = hermite(lat["f0"], 0.0, f_lift, 0.0, st.t_shift, tau)
         # Forward (along f): from the start to the new contact midpoint over the swing and the
         # double support after it. A forward target held during the swing made the MPC roll the
         # stance wheel backwards to compensate the swing leg's mass moving forward (curb step, D-43).
         mid = 0.5 * (S + land_xy)
-        f_mid = float(np.dot(mid - S, f))
+        f_mid = float(np.dot((mid if st.com_end is None else np.asarray(st.com_end, float)) - S, f))
+        f_up = f_lift + (0.5 * st.v_fwd * min(st.v_fwd / 2.0, st.t_shift) if st.v_fwd else 0.0)
         T_f = st.t_swing + st.t_unshift
-        if ph == "swing":
+        if ph == "shift":
+            pass                 # e, fw set above. Was overwritten by the branch below until D-61 (bug since D-43)
+        elif ph == "swing":
             x = w * (tau - st.t_swing / 2)
             e, de = lat["e_min"] * np.cosh(x), lat["e_min"] * w * np.sinh(x)
-            fw, dfw = hermite(lat["f0"], 0.0, f_mid, 0.0, T_f, tau)
+            fw, dfw = hermite(f_up, st.v_fwd, f_mid, 0.0, T_f, tau)
         else:
             e_mid = float(np.dot(mid - S, n))
             t_dec = min(2.0 * abs(e_mid - lat["e0"]) / max(abs(lat["de0"]), 1e-6), st.t_unshift)
             e, de = hermite(lat["e0"], -lat["de0"], e_mid, 0.0, t_dec, tau) if tau < t_dec else (e_mid, 0.0)
-            fw, dfw = hermite(lat["f0"], 0.0, f_mid, 0.0, T_f, st.t_swing + tau)
+            fw, dfw = hermite(f_up, st.v_fwd, f_mid, 0.0, T_f, st.t_swing + tau)
         return S + e * n + fw * f, de * n + dfw * f
 
     # ---------------------------------------------------------------------------------------------
@@ -226,6 +261,8 @@ class StepPlanner:
             if st.t1 <= t_now or st.t0 > t_now + self.N * self.dt:
                 continue
             lat = self._frame(st, t_now, meas)
+            if st.latch and t_now < st.t_lift:     # the swing starts where the wheel is at lift-off (D-59)
+                lat["lift"] = meas.centres[1 - st.stance].copy()
             land_xy, land_z = self._landing(st, lat, t_now, meas)
             sw = 1 - st.stance
             for k in range(N1):
@@ -243,6 +280,18 @@ class StepPlanner:
                     c[k, sw] = 0.0
                     zg[k, sw] = land_z
                     p_sw[k, 3 * sw:3 * sw + 3] = self._swing_point(st, lat, land_xy, land_z, tau / st.t_swing)
+        if self.pause_hold and self.steps and t_now >= self.steps[0].t0:
+            past = [st for st in self.steps if st.land and t_now >= st.t1]
+            if past:
+                if getattr(self, "held_step", None) is not past[-1]:      # where the robot stands once the step is over
+                    self.held_step, self.hold_xy = past[-1], meas.contacts[:, :2].mean(axis=0)
+                # A speed towards the hold point, not a CoM target: with a CoM target (g_com) the terminal
+                # capture-point condition no longer keeps the wheels under the CoM, and the robot spins.
+                f_ = np.array([np.cos(meas.yaw), np.sin(meas.yaw)])
+                v_hold = np.clip(1.5 * np.dot(self.hold_xy - meas.com[:2], f_), -0.25, 0.25)
+                for k in range(N1):
+                    if c[k].min() > 0.5 and g_com[k] == 0.0:
+                        com_v[k], active = v_hold * f_, True
         com_z = (c * zg).sum(1) / np.maximum(c.sum(1), 1.0) + self.height
         # Heading reference: the reference generator restarts it from the measured yaw at every solve
         # (so w_theta has no effect); during a step sequence it is held at the heading of its start,
@@ -251,13 +300,40 @@ class StepPlanner:
             self.heading = meas.yaw
         started = bool(self.steps) and t_now >= self.steps[0].t0 - self.N * self.dt
         t_end = max(st.t1 for st in self.steps) if self.steps else 0.0
-        in_sequence = started and t_now < t_end
+        in_sequence = started and (t_now < t_end or self.open_end)
         mode = float(in_sequence)
-        if started and self.settle > 0.0 and t_end <= t_now < t_end + self.settle:   # D-46
+        if started and not self.open_end and self.settle > 0.0 and t_end <= t_now < t_end + self.settle:   # D-46
             in_sequence, mode = True, 1.0 - (t_now - t_end) / self.settle
         theta = np.full(N1, self.heading) if in_sequence else None
-        return dict(c=c, zg=zg, g_com=g_com, com_xy=com_xy, com_vxy=com_v if active else None,
+        hold = self._split_hold(t_now, meas, c, p_sw, g_com, com_xy, com_v, t_end)
+        active = active or bool(hold.any())
+        return dict(c=c, zg=zg, g_com=g_com, com_xy=com_xy, com_vxy=com_v if active else None, hold=hold,
                     p_swing=p_sw, com_z=com_z, theta=theta, step_mode=mode * float(self.step_mode))
+
+
+    def _split_hold(self, t_now, meas, c, p_sw, g_com, com_xy, com_v, t_end):
+        """Hold gates (N+1, 2) of the staggered double support (D-53); fills the wheel targets and, in
+        the pause between two steps, the CoM target (midpoint of the contacts)."""
+        hold = np.zeros((self.N + 1, 2))
+        swinging = any(st.t_lift <= t_now < st.t_land for st in self.steps)
+        if not self.split_hold or swinging or not self.steps or not self.steps[0].t_land <= t_now < t_end:
+            self.held = None
+            return hold
+        if self.held is None:
+            d = np.array([np.cos(meas.yaw), np.sin(meas.yaw)])
+            if abs(float(np.dot(meas.contacts[0, :2] - meas.contacts[1, :2], d))) > self.min_split:
+                self.held = meas.centres.copy()
+        if self.held is None:
+            return hold
+        mid = self.held[:, :2].mean(axis=0)
+        for k in range(self.N + 1):
+            if c[k].min() < 0.5:                 # up to the next lift-off only
+                break
+            hold[k] = 1.0
+            p_sw[k] = self.held.reshape(-1)
+            if g_com[k] == 0.0:                  # pause: no step defines the CoM target
+                g_com[k], com_xy[k], com_v[k] = 1.0, mid, 0.0
+        return hold
 
 
 # -------------------------------------------------------------------------------------------------

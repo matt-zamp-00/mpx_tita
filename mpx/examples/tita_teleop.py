@@ -1,25 +1,34 @@
-"""Drive TITA in MuJoCo like the real robot: maneuvers + continuous commands, MPC + WBC underneath.
+"""Drive TITA in MuJoCo like the real robot: DDT maneuvers + continuous commands. The standard viewer.
 
-    JAX_PLATFORMS=cpu pixi run python mpx/examples/tita_teleop.py --set preset=baseline
-    JAX_PLATFORMS=cpu pixi run python mpx/examples/tita_teleop.py --set preset=baseline --start standing
+    pixi run python mpx/examples/tita_teleop.py                                          # whole-body MPC (wb_fast)
+    pixi run python mpx/examples/tita_teleop.py --curb 0.05                              # with a 5 cm curb ahead
+    pixi run python mpx/examples/tita_teleop.py --set preset=wb_unlocked --plant fast    # up to 5 m/s
+    pixi run python mpx/examples/tita_teleop.py --set preset=baseline                    # reduced MPC + WBC
 
 The robot starts folded on the ground (as the real one does). Keys (click the viewer first):
     7 transform up     8 transform down     5 jump     6 idle (passive, emergency)
     Up/Down forward speed   Left/Right yaw rate   Space stop
     PgUp/PgDn CoM height level (0.28 / 0.34 / 0.40 m)
     Home/End pitch   Insert/Delete roll   9 level the base
+    F8 put one wheel on the curb ahead   F9 level up: bring the other wheel
 Headless check of a scripted sequence: --script "7@0.5,5@12,8@16" --duration 22 (key@time).
-Design decisions: D-19 ... D-23 in docs/DECISIONS.md (thesis repository).
+Design decisions: D-19 ... D-23, D-57 ... D-59 in docs/DECISIONS.md (thesis repository).
 """
 import argparse
+import contextlib
 import os
 import sys
+import threading
 import time
 
 dir_path = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(os.path.abspath(os.path.join(dir_path, "..")))
 sys.path.append(os.path.abspath(os.path.join(dir_path, "..", "..", "experiments")))
 os.environ.setdefault("XLA_FLAGS", "--xla_gpu_enable_command_buffer=")
+os.environ.setdefault("JAX_PLATFORMS", "cpu")
+sys.path.insert(0, os.path.abspath(os.path.join(dir_path, "..", "..")))     # this checkout's mpx, not another one
+from mpx.utils.cpu import pin_fast_cores
+pin_fast_cores()                                  # before JAX creates its threads (D-56)
 
 import jax
 import jax.numpy as jnp
@@ -38,6 +47,19 @@ jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
 jax.config.update("jax_persistent_cache_min_compile_time_secs", 0)
 
 KEYS = {"5": "jump", "6": "idle", "7": "transform_up", "8": "transform_down"}
+
+
+@contextlib.contextmanager
+def open_viewer(model, data, key_callback):
+    """MuJoCo's passive viewer, closed completely on exit. Python would otherwise shut GLFW down
+    while the window thread is still closing, which sometimes crashes after the simulation ended."""
+    before = set(threading.enumerate())
+    with mujoco.viewer.launch_passive(model, data, key_callback=key_callback) as viewer:
+        threads = set(threading.enumerate()) - before
+        yield viewer
+    for th in threads:
+        if th.name.endswith("(_launch_internal)"):
+            th.join(timeout=3.0)
 
 
 def _raw_state(model, data, base_body_id, contact_ids):
@@ -82,11 +104,52 @@ def _start_folded(model, data):
     data.time = 0.0
 
 
+def run_wb(args, params):
+    """Whole-body MPC for everything on the wheels (mpx/utils/tita_sim.py). See D-59."""
+    import speed_envelope as plants
+    from baseline_eval import make_controller
+    from mpx.utils.tita_sim import TitaSim
+    print("Preparing the controller (about a minute, longer the first time)...", flush=True)
+    wb = make_controller(config)
+    if args.curb:
+        import step_eval
+        model = step_eval.make_scene("curb", args.curb, 1.5)
+        plants.limit_torque(model, args.plant)
+    else:
+        model = plants.make_plant(args.plant, args.scene)
+    sim = TitaSim(model, config, wb, params)
+    if args.plant in plants.WHEEL_SPEED:          # after every model is compiled
+        mujoco.set_mjcb_passive(plants.motor_speed_limit(plants.WHEEL_SPEED[args.plant]))
+    sim.reset(args.start)
+    if args.headless:
+        log, fell = sim.play(args.script, args.duration)
+        print(f"simulated {sim.data.time:.1f} s, {'FELL' if fell else 'no fall'}, max tilt {max(r['tilt'] for r in log):.0f} deg")
+        for e in sim.tele.events:
+            print("  t=%.2f -> %s" % e)
+        return
+    data, cmd = sim.data, sim.cmd
+    with open_viewer(model, data, cmd.key_callback) as viewer:
+        viewer.cam.type = mujoco.mjtCamera.mjCAMERA_TRACKING
+        viewer.cam.trackbodyid, viewer.cam.distance = sim.base, 3.0
+        print("Viewer open. Click it, then press 7 to stand up.", flush=True)
+        t_next = time.perf_counter()
+        while viewer.is_running():
+            for _ in range(8):                     # 16 ms of simulation per frame
+                sim.step()
+            viewer.set_texts((None, None, "\n".join(TeleopCommand.KEYS_HELP), "\n".join(sim.tele.status())))
+            viewer.sync()
+            t_next = max(t_next + 8 * model.opt.timestep, time.perf_counter() - 0.1)
+            time.sleep(max(0.0, t_next - time.perf_counter()))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scene", default="flat")
     ap.add_argument("--start", choices=("folded", "standing"), default="folded")
-    ap.add_argument("--set", nargs="+", default=[], metavar="KEY=VALUE",
+    ap.add_argument("--plant", default="urdf", choices=("ideal", "urdf", "fast"),
+                    help="motor limits of the simulated robot (whole-body MPC only)")
+    ap.add_argument("--curb", type=float, default=0.0, metavar="H", help="a curb of this height (m), 1.5 m ahead")
+    ap.add_argument("--set", nargs="+", default=["preset=wb_fast"], metavar="KEY=VALUE",
                     help="config overrides as in the eval scripts, e.g. preset=baseline")
     ap.add_argument("--param", nargs="+", default=[], metavar="KEY=VALUE",
                     help="TeleopParams overrides, e.g. jump_acc=6.0 height_rate=0.2")
@@ -106,6 +169,8 @@ def main():
         setattr(params, k, v.lower() in ("1", "true", "yes") if isinstance(old, bool) else type(old)(v))
     # The stand-up handover asks for CoM heights below the locomotion range (D-22).
     config.h_min = min(config.h_min, params.standup_h_min)
+    if config.mpc_model == "wb":
+        return run_wb(args, params)
 
     model = mujoco.MjModel.from_xml_path(os.path.join(dir_path, "..", "data", "tita", f"scene_{args.scene}.xml"))
     model.opt.timestep = config.dt_sim
@@ -242,7 +307,7 @@ def main():
             np.savez(args.log, log=np.array(log), events=np.array(tele.events, dtype=object))
         return
 
-    with mujoco.viewer.launch_passive(model, data, key_callback=cmd.key_callback) as viewer:
+    with open_viewer(model, data, cmd.key_callback) as viewer:
         viewer.cam.distance *= 5.5
         viewer.sync()
         while viewer.is_running():

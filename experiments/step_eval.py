@@ -66,10 +66,12 @@ def wheel_in_contact(model, data, wheel_geoms):
 
 def make_scene(name, h=0.05, edge=0.15):
     if name == "curb":
-        model = mujoco.MjModel.from_xml_path(os.path.join(be.repo_root, "mpx/data/tita/scene_steps.xml"))
-        g = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "step_1")
-        model.geom_size[g] = [0.6, 4.0, h / 2]
-        model.geom_pos[g] = [edge + 0.6, 0.0, h / 2]
+        # Edit the scene before compiling it: changing geom_pos / geom_size of a compiled model leaves
+        # MuJoCo's collision bounding boxes where they were, and the wheels pass through the curb (D-52).
+        spec = mujoco.MjSpec.from_file(os.path.join(be.repo_root, "mpx/data/tita/scene_steps.xml"))
+        g = spec.geom("step_1")
+        g.size, g.pos = [0.6, 4.0, h / 2], [edge + 0.6, 0.0, h / 2]
+        model = spec.compile()
     else:
         model = mujoco.MjModel.from_xml_path(os.path.join(be.repo_root, "mpx/data/tita/scene_flat.xml"))
     model.opt.timestep = be.config.dt_sim
@@ -88,13 +90,20 @@ def build_plan(args, cfg, meas0):
     elif args.scenario == "curb":
         steps = ts.curb_step_up(1.0, args.edge + args.land_margin, args.h, tuple(meas0.contacts[:, 1]),
                                 pause=args.pause, **kw)
+        s2 = steps[1]            # level up: forward momentum while the rear wheel lifts (D-58)
+        s2.v_fwd = args.v2
+        s2.land_xy = (args.edge + args.land2, s2.land_xy[1])
+        if args.v2:
+            s2.com_end = (args.edge + args.end2, 0.0)
     else:
         raise ValueError(args.scenario)
-    pl = ts.StepPlanner(cfg.N, cfg.dt_mpc, cfg.wheel_radius, be.H0, k_cp=args.k_cp, steps=steps)
+    pl = ts.StepPlanner(cfg.N, cfg.dt_mpc, cfg.wheel_radius, args.height, k_cp=args.k_cp, steps=steps)
     pl.step_mode = not args.no_step_mode
     pl.touchdown_depth = args.td_depth
     pl.settle = args.settle
     pl.pos_hold_max = args.pos_hold
+    pl.split_hold = args.split_hold
+    pl.pause_hold = args.pause_hold
     return pl
 
 
@@ -124,9 +133,9 @@ def run(args, mpc, cfg):
     mpc_state = mpc.reset()
     theta_prev = 0.0
     tau = np.zeros(model.nu)
-    log = {k: [] for k in ("t", "yaw", "c_plan", "on", "centre_z", "contact_xy", "com", "tilt", "ground", "tau", "mpc_ms", "dist", "wz")}
+    log = {k: [] for k in ("t", "yaw", "c_plan", "on", "centre_z", "contact_xy", "com", "tilt", "ground", "tau", "mpc_ms", "dist", "wz", "qpos", "com_ref")}
     fell_at = None
-    cmd = np.array([args.v, 0.0, 0.0, be.H0])
+    cmd = np.array([args.v, 0.0, 0.0, args.height])
     last_sched = None
     for k in range(n_steps):
         t = k * dt
@@ -179,6 +188,8 @@ def run(args, mpc, cfg):
             log["tau"].append(tau.tolist())
             log["dist"].append(float(np.asarray(mpc_state.dist)[0, 0]))
             log["wz"].append(float(data.qvel[5]))
+            log["com_ref"].append(np.r_[last_sched["com_xy"][0], last_sched["g_com"][0]] if last_sched is not None else np.zeros(3))
+            log["qpos"].append(data.qpos.copy())          # for experiments/view_step.py
             com_h = meas.com[2] - float(np.mean(meas.ground))
             if not np.all(np.isfinite(tau)) or tilt > FALL_TILT_RAD or com_h < be.FALL_COM_HEIGHT:
                 fell_at = t
@@ -260,6 +271,7 @@ def main():
     p.add_argument("--set", nargs="*", default=[])
     p.add_argument("--duration", type=float, default=None)
     p.add_argument("--steps", type=int, default=6)
+    p.add_argument("--height", type=float, default=be.H0, help="CoM height, m (0.33 leaves the legs room to step, D-58)")
     p.add_argument("--h", type=float, default=0.05)
     p.add_argument("--edge", type=float, default=0.15)
     p.add_argument("--land_margin", type=float, default=0.12)
@@ -278,6 +290,11 @@ def main():
     p.add_argument("--no_comz", action="store_true", help="keep the reference generator's CoM height")
     p.add_argument("--pos_hold", type=float, default=0.0, help="max fore-aft wheel offset of the position hold, m (D-48)")
     p.add_argument("--settle", type=float, default=1.0, help="settle phase after the last step, s (D-46)")
+    p.add_argument("--split_hold", action="store_true", help="hold a staggered stance (curb steps, D-53)")
+    p.add_argument("--v2", type=float, default=0.0)
+    p.add_argument("--land2", type=float, default=0.12)
+    p.add_argument("--end2", type=float, default=0.15)
+    p.add_argument("--pause_hold", action="store_true", help="hold the position between steps (D-58)")
     p.add_argument("--out", default=None)
     p.add_argument("--variants", default=None, help="json list of {name, set, args} run in one process")
     args = p.parse_args()
@@ -306,6 +323,7 @@ def main():
         if args.out:
             os.makedirs(args.out, exist_ok=True)
             np.savez(os.path.join(args.out, f"{a.scenario}_{var.get('name')}.npz"),
+                     scenario=a.scenario, h=a.h, edge=a.edge,
                      **{k: np.asarray(v) for k, v in log.items()})
     if args.out:
         with open(os.path.join(args.out, "results.json"), "w") as f:

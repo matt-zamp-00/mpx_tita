@@ -11,7 +11,8 @@ set -u
 OUT=${OUT:?set OUT}
 JOBS=${JOBS:-3}
 MIN_FREE_MB=${MIN_FREE_MB:-4500}
-BASE="preset=wb_tracking"
+# wb_tracking as it was during the search, without the S2 shaper it has since D-50
+BASE="preset=wb W_wb.w_h=6e5 wb_dist_gain=0.6 W_wb.w_dq=1"
 # name | shaper overrides
 SHAPERS=(
   "S0|"

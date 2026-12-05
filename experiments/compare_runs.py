@@ -37,6 +37,16 @@ def ok(r):
     return r["fell"] in ("False", "false", "0")
 
 
+# Curbs on the commanded path of each scenario (scene_steps.xml). "Crossed" = did not fall AND both
+# wheels were on every one of them (baseline_eval.curb_metrics, D-51 in docs/DECISIONS.md).
+# "arc" is left out: whether its path reaches the curb at all depends on how fast the controller turns.
+CURBS = {"vx_step": {"step_1", "step_2"}, "backward": {"step_0"}}
+
+
+def crossed(r):
+    return ok(r) and CURBS[r["scenario"]] <= set(r["curbs_climbed"].split())
+
+
 def main(args):
     runs = OrderedDict()
     for a in args:
@@ -47,7 +57,7 @@ def main(args):
     groups = OrderedDict(all=lambda k: True)
     for sc in sorted({k[0] for k in keys}):
         groups[sc] = (lambda s: lambda k: k[0] == s)(sc)
-    groups["curb crossings"] = lambda k: k[0] == "steps" and k[1] in ("vx_step", "backward", "arc")
+    groups["curb cases survived"] = lambda k: k[0] == "steps" and k[1] in ("vx_step", "backward", "arc")
     groups["off curbs"] = lambda k: not (k[0] == "steps" and k[1] in ("vx_step", "backward", "arc"))
     for sn in sorted({k[1] for k in keys}):
         groups[f"scenario {sn}"] = (lambda s: lambda k: k[1] == s)(sn)
@@ -57,6 +67,19 @@ def main(args):
         print(f"{g:22s} {len(ks):4d} " + " ".join(
             f"{sum(ok(runs[n][k]) for k in ks):5d} ({100 * sum(ok(runs[n][k]) for k in ks) / max(len(ks), 1):3.0f}%)"
             for n in runs))
+    curb = [k for k in keys if k[0] == "steps" and k[1] in CURBS]
+    if curb and all("curbs_climbed" in runs[n][k] for n in runs for k in curb):
+        for sn in ["all", *CURBS]:
+            ks = [k for k in curb if sn in ("all", k[1])]
+            print(f"{'crossed ' + sn:22s} {len(ks):4d} " + " ".join(
+                f"{sum(crossed(runs[n][k]) for k in ks):5d} ({100 * sum(crossed(runs[n][k]) for k in ks) / max(len(ks), 1):3.0f}%)"
+                for n in runs))
+        print("\nCurbs crossed, paired (row vs column): fixed / broken, McNemar p")
+        for i, a in enumerate(runs):
+            for b in list(runs)[i + 1:]:
+                fixed = sum((not crossed(runs[a][k])) and crossed(runs[b][k]) for k in curb)
+                broken = sum(crossed(runs[a][k]) and not crossed(runs[b][k]) for k in curb)
+                print(f"  {a} -> {b}: {fixed} fixed / {broken} broken, p = {mcnemar(fixed, broken):.3g}")
     names = list(runs)
     print("\nPaired (row vs column): fixed / broken, McNemar p")
     for i, a in enumerate(names):

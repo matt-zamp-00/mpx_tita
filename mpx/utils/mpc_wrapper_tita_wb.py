@@ -27,6 +27,13 @@ import mpx.utils.tita_wb as wb
 from mpx.utils.mpc_wrapper_dfcip import BatchedMPCControllerWrapper as _Reduced
 
 
+# Leg geometry of tita.xml: hip-roll axis offset (m); CoM height above the wheel contacts vs knee angle with
+# the CoM over the wheels (hip pitch changes by -0.5 rad per rad of knee). D-58.
+HIP_Y = 0.0895
+LEG_H = jnp.array([0.140, 0.267, 0.282, 0.296, 0.310, 0.323, 0.335, 0.347, 0.359, 0.369, 0.379, 0.389, 0.397, 0.405, 0.412, 0.419])
+LEG_KNEE = jnp.array([-2.65, -2.12, -2.02, -1.92, -1.82, -1.72, -1.62, -1.52, -1.42, -1.32, -1.22, -1.12, -1.02, -0.92, -0.82, -0.72])
+
+
 @struct.dataclass
 class Sol:
     a: jax.Array        # (n,) unused (kept: the eval scripts wait on sol.a)
@@ -62,6 +69,8 @@ class WholeBodyMPCWrapper:
         if n_env != 1:
             raise ValueError("WholeBodyMPCWrapper supports n_env = 1")
         self.config = cfg = config
+        # Gains as configured: the simulation changes config.W_wb / wb_kp during steps and starts from these (D-59).
+        self.base_weights, self.base_kp = dict(config.W_wb), list(config.wb_kp)
         self.n_env = n_env
         if model is None:
             model = mujoco.MjModel.from_xml_path(cfg.model_path)
@@ -82,14 +91,30 @@ class WholeBodyMPCWrapper:
         self._equality = partial(wb.equality, self.model, dt, float(cfg.wb_contact_T))
         jr = model.jnt_range[1:][np.array(wb.LEG_JOINTS)]          # joint 0 is the free joint
         margin = float(cfg.wb_joint_margin)
+        # Folded end of the knees: left to the mechanical stop. The stand-up starts on that limit, and the
+        # interior-point iterate stays stuck on a bound it starts on (D-59).
+        lo = jr[:, 0] + margin
+        lo[[2, 5]] -= float(getattr(cfg, "wb_knee_fold_slack", 0.2))
         self._inequality = partial(
             wb.inequality, self.model, float(cfg.mu_mpc), float(cfg.fz_min_mpc), float(cfg.fz_max_mpc),
             jnp.asarray(cfg.wb_tau_max, dtype=jnp.float64),
-            jnp.asarray(jr[:, 0] + margin), jnp.asarray(jr[:, 1] - margin))
+            jnp.asarray(lo), jnp.asarray(jr[:, 1] - margin))
         ip = partial(ip_solver.ip_mpc_merit, cost, dyn, hess, False,
                      equality=self._equality, inequality=self._inequality,
                      multiplier_regularization=getattr(cfg, "ip_multiplier_regularization", 1e-8),
                      acceptance=getattr(cfg, "ip_line_search", "rti"))
+
+        # wb_solver "fast": same step, derivatives and Riccati recursion shared (ip_solver_wb, D-56)
+        if getattr(cfg, "wb_solver", "generic") == "fast":
+            import mpx.utils.ip_solver_wb as fast
+            if getattr(cfg, "ip_line_search", "rti") != "rti":
+                raise ValueError('wb_solver="fast" implements ip_line_search="rti" only')
+            step = partial(fast.ip_rti_step,
+                           partial(fast.stage_dynamics, self.model, dt, float(cfg.wb_contact_T)),
+                           partial(wb.residual, self.model, N, q_nom, omega0), self._inequality,
+                           multiplier_regularization=getattr(cfg, "ip_multiplier_regularization", 1e-8))
+            ip = lambda ref, par, W, x0, X, U, V, Veq_in, Vineq_in, slack_in, regularization: step(
+                ref, par, W, x0, X, U, V, Veq_in, Vineq_in, slack_in, regularization)
 
         def work(iterations, reference, parameter, W, x0, X, U, V, Veq, Vineq, slack, reg):
             def body(_, c):
@@ -106,7 +131,9 @@ class WholeBodyMPCWrapper:
             mpc_utils.reference_generator_dfcip_online, N, dt, cfg.mass, cfg.grav, cfg.h_min, cfg.h_max,
             cfg.a_default, cfg.tau_v, cfg.alpha_default, cfg.tau_omega, cfg.az_default,
             height_reference=getattr(cfg, "height_reference", "measured"),
-            speed_reference=getattr(cfg, "speed_reference", "measured"))))
+            speed_reference=getattr(cfg, "speed_reference", "measured"),
+            a_prof_max=getattr(cfg, "a_prof_max", None),
+            j_prof_max=getattr(cfg, "j_prof_max", None))))
         self._process_state_jit = jax.jit(partial(_Reduced._process_state_impl, None))
         self._cold_memory = jax.jit(self._cold_memory_impl)
         self._torque_jit = jax.jit(self._torque_impl)
@@ -114,6 +141,8 @@ class WholeBodyMPCWrapper:
 
         fz0 = self.model.mass * cfg.grav / 2.0
         self.u_ref = jnp.concatenate([jnp.zeros(wb.NJ), jnp.array([0.0, 0.0, fz0, 0.0, 0.0, fz0])])
+        self._tick = jax.jit(partial(self._tick_impl, False))
+        self._tick_cold = jax.jit(partial(self._tick_impl, True))
         self._warmup(model)
 
     def _warmup(self, mj_model):
@@ -177,94 +206,114 @@ class WholeBodyMPCWrapper:
     def shift_warm_start(self, trajectory):
         return self._interp(trajectory, np.arange(trajectory.shape[1]) + self.shift)
 
-    def reference(self, x0, cmd, rate):
-        """Whole-body references from the reduced controller's shaped command (same shaping)."""
+    def leg_targets(self, cmd, base_rp, zg):
+        """(n, N+1, 3): hip-roll shift and left - right (hip pitch, knee) difference of the leg posture for a
+        base rolled by base_rp[0] over wheels at ground heights zg. See D-58."""
+        roll = base_rp[:, 0:1]
+        # left leg longer when the right side is down and when the left wheel stands lower
+        dl = 2.0 * HIP_Y * jnp.sin(roll) - (zg[..., 0] - zg[..., 1])
+        h = cmd[:, 3:4]
+        knee = lambda x: jnp.interp(x, LEG_H, LEG_KNEE)
+        dk = knee(h + dl / 2.0) - knee(h - dl / 2.0)
+        return jnp.stack([jnp.broadcast_to(-roll, dl.shape), -0.5 * dk, dk], axis=-1)
+
+    def reference(self, x0, cmd, rate, base_rp, sched):
+        """Reference (n, N+1, N_REF) and command profile: the reduced controller's shaped command, the
+        commanded base roll and pitch (base_rp, D-57) and the contact schedule (schedule_arrays, D-40)."""
+        cap = getattr(self.config, "v_wheel_cmd_max", None)
+        if cap is not None:      # |v| + |omega| d/2 <= cap: the faster wheel keeps headroom for balance
+            v_lim = jnp.maximum(cap - jnp.abs(cmd[:, 2]) * self.config.d / 2.0, 0.0)
+            cmd = cmd.at[:, 0].set(jnp.clip(cmd[:, 0], -v_lim, v_lim))
         x_ref, _, rates = self._ref_gen(x0, cmd, rate)
-        ref = jnp.concatenate([x_ref[..., 2:3], x_ref[..., 3:6], x_ref[..., 10:11], x_ref[..., 12:13],
-                               x_ref[..., 6:8]], axis=-1)       # (n, N+1, 8)
+        r, p, th = base_rp[:, 0:1], base_rp[:, 1:2], x_ref[..., 10]
+        a, b = jnp.sin(p) * jnp.cos(r), -jnp.sin(r)
+        tilt = jnp.stack([jnp.cos(th) * a - jnp.sin(th) * b, jnp.sin(th) * a + jnp.cos(th) * b], axis=-1)
+        pick = lambda gate, value, default: jnp.where(gate > 0.5, value, default)
+        ref = jnp.concatenate([
+            pick(sched["g_z"], sched["com_z"], x_ref[..., 2])[..., None],
+            pick(sched["g_v"], sched["com_v"], x_ref[..., 3:5]),
+            pick(sched["g_vz"], sched["com_vz"], x_ref[..., 5])[..., None],
+            pick(sched["g_theta"], sched["theta"], x_ref[..., 10])[..., None], x_ref[..., 12:13], tilt,
+            sched["ref"], self.leg_targets(cmd, base_rp, sched["zg"])], axis=-1)
         return ref, rates
 
     def schedule_arrays(self, ground, schedule=None):
-        """Parameter block and reference block of the contact schedule (D-40), always full size so
-        that rolling and stepping use the same compiled solve. schedule: None (both wheels in
-        contact at every stage) or a dict of per-stage arrays (N+1 stages, see tita_step.Schedule):
-        c (N+1, 2), zg (N+1, 2), g_com (N+1,), com_xy (N+1, 2), p_swing (N+1, 6), com_z (N+1,) or None."""
+        """Contact schedule (D-40) as arrays of fixed size, so that rolling and stepping use the same
+        compiled solve. schedule: None (both wheels in contact at every stage) or the dict of
+        tita_step.StepPlanner.schedule. g_*: 1 = the schedule overrides that reference."""
         n, N1 = ground.shape[0], self.N + 1
+        one = lambda k: np.asarray(schedule[k], dtype=float)[None]
         if schedule is None:
-            c = jnp.ones((n, N1, 2))
-            zg = jnp.broadcast_to(jnp.asarray(ground)[:, None, :], (n, N1, 2))
-            extra = jnp.zeros((n, N1, wb.N_REF - wb.N_REF_BASE - 2))
-            com_z = com_v = None
-            self._theta_override = None
+            c = np.ones((n, N1, 2))
+            zg = np.broadcast_to(np.asarray(ground)[:, None, :], (n, N1, 2))
+            extra = np.zeros((n, N1, 12))
+            out = dict(com_z=np.zeros((n, N1)), com_v=np.zeros((n, N1, 2)), theta=np.zeros((n, N1)),
+                       g_z=0.0, g_v=0.0, g_theta=0.0, freeze=0.0, com_vz=np.zeros((n, N1)), g_vz=0.0)
         else:
-            f = lambda k, d=None: jnp.asarray(schedule[k], dtype=jnp.float64)[None]
-            c, zg = f("c"), f("zg")
-            mode = jnp.full((1, N1, 1), float(schedule.get("step_mode", 0.0)))
-            extra = jnp.concatenate([f("g_com")[..., None], f("com_xy"), f("p_swing"), mode], axis=-1)
-            com_z = schedule.get("com_z")
-            com_z = None if com_z is None else f("com_z")
-            com_v = schedule.get("com_vxy")
-            com_v = None if com_v is None else f("com_vxy")
-            theta = schedule.get("theta")
-            self._theta_override = None if theta is None else f("theta")
-        param = jnp.concatenate([c[..., 0], c[..., 1], zg[..., 0], zg[..., 1]], axis=-1)   # (n, 4(N+1))
-        ref_block = jnp.concatenate([c, extra], axis=-1)                                     # (n, N+1, 12)
-        return param, ref_block, com_z, com_v
+            c, zg = one("c"), one("zg")
+            mode = float(schedule.get("step_mode", 0.0))
+            extra = np.concatenate([one("g_com")[..., None], one("com_xy"), one("p_swing"),
+                                    np.full((1, N1, 1), mode), one("hold")], axis=-1)
+            has = lambda k: schedule.get(k) is not None
+            # The yaw-disturbance observer (D-35) models wheel scrub in rolling: held during a step (D-42).
+            stepping = bool(np.any(schedule["c"] < 0.5)) or has("com_vxy") or mode > 0.0
+            out = dict(com_z=one("com_z") if has("com_z") else np.zeros((1, N1)),
+                       com_v=one("com_vxy") if has("com_vxy") else np.zeros((1, N1, 2)),
+                       theta=one("theta") if has("theta") else np.zeros((1, N1)),
+                       com_vz=one("com_vz") if has("com_vz") else np.zeros((1, N1)), g_vz=float(has("com_vz")),
+                       g_z=float(has("com_z")), g_v=float(has("com_vxy")), g_theta=float(has("theta")),
+                       freeze=float(stepping and bool(getattr(self.config, "wb_step_freeze_dist", True))))
+        out.update(zg=zg, ref=np.concatenate([c, extra], axis=-1),
+                   param=np.concatenate([c[..., 0], c[..., 1], zg[..., 0], zg[..., 1]], axis=-1))
+        return {k: jnp.asarray(v, dtype=jnp.float64) for k, v in out.items()}
 
-    def run(self, state: WBState, x0, cmd, qpos=None, qvel=None, ground=None, phase="W", schedule=None):
+    def run(self, state: WBState, x0, cmd, qpos=None, qvel=None, ground=None, phase="W", base_rp=None,
+            schedule=None):
         """One MPC solve. x0: reduced state (n, 13) from process_state; qpos, qvel: (n, 15), (n, 14)
-        measured; ground: (n, 2) ground height under the left / right wheel (contact points);
-        schedule: contact schedule of a step (D-40, mpx.utils.tita_step), None = rolling."""
+        measured; ground: (n, 2) ground height under the left / right wheel (contact points); base_rp:
+        commanded roll and pitch; schedule: contact schedule of a step (tita_step), None = rolling."""
         cfg = self.config
         x_full = jnp.concatenate([jnp.asarray(qpos), jnp.asarray(qvel)], axis=-1)
-        if ground is None:
-            ground = jnp.zeros((x_full.shape[0], 2))
-        reference, rates = self.reference(x0, cmd, state.ref_rate)
-        sched_param, ref_block, com_z, com_v = self.schedule_arrays(jnp.asarray(ground), schedule)
-        if com_z is not None:
-            reference = reference.at[..., 0].set(com_z)
-        if com_v is not None:       # CoM horizontal velocity of the step's sway (D-41)
-            reference = reference.at[..., 1:3].set(com_v)
-        if self._theta_override is not None:   # heading held during a step sequence (D-42)
-            reference = reference.at[..., 4].set(self._theta_override)
-        reference = jnp.concatenate([reference, ref_block], axis=-1)
-        W = jnp.tile(self.weight_vector(), (self.n_env, 1))
-        cold = int(np.asarray(state.n_solves)[0]) == 0
-        # The yaw-disturbance observer (D-35) models the wheels' scrub friction in rolling; during a
-        # step (single support, impacts) its yaw-rate prediction error is not that, so its estimate
-        # is held until the step ends (wb_step_freeze_dist, D-42).
-        stepping = schedule is not None and (bool(np.any(np.asarray(schedule["c"]) < 0.5))
-                                             or schedule.get("com_vxy") is not None
-                                             or float(schedule.get("step_mode", 0.0)) > 0.0)
-        freeze = stepping and bool(getattr(cfg, "wb_step_freeze_dist", True))
-        dist = state.dist if (cold or freeze) else self._observer_jit(
-            state.dist, state.X_plan, state.t_plan, x_full, self._observer_gains())
-        parameter = jnp.concatenate([jnp.asarray(ground), dist, sched_param], axis=-1)
+        n = x_full.shape[0]
+        ground = jnp.zeros((n, 2)) if ground is None else jnp.asarray(ground)
+        base_rp = jnp.zeros((n, 2)) if base_rp is None else jnp.atleast_2d(jnp.asarray(base_rp))
+        sched = self.schedule_arrays(ground, schedule)
+        W = self.weight_vector()[None]
+        cold = int(state.n_solves[0]) == 0
+        args = (state, x0, jnp.asarray(cmd), x_full, ground, base_rp, sched, W, self._observer_gains())
+        new_state, reference, ok = (self._tick_cold if cold else self._tick)(*args)
+        if bool(ok):
+            return new_state, reference
+        # Non-finite iterate: restart from a cold guess at the next solve, hold the old plan.
+        return self.reset().replace(ref_rate=new_state.ref_rate, X_plan=state.X_plan, U_plan=state.U_plan,
+                                    sol=state.sol), reference
+
+    def _tick_impl(self, cold, state, x0, cmd, x_full, ground, base_rp, sched, W, gains):
+        """The whole MPC tick, compiled as one function. See D-56."""
+        reference, rates = self.reference(x0, cmd, state.ref_rate, base_rp, sched)
         if cold:
-            X = jnp.broadcast_to(x_full[:, None, :], state.X.shape)
-            U = state.U
-            mem = self._cold_memory(X, U, parameter)
-            args = (X, U, mem["V"], mem["Veq"], mem["Vineq"], mem["slack"], mem["reg"])
-            solve = self._solve_cold
+            dist = state.dist
         else:
-            args = (state.X, state.U, state.V, state.Veq, state.Vineq, state.slack, state.reg)
-            solve = self._solve
-        X, U, V, Veq, Vineq, slack, reg = solve(reference, parameter, W, x_full, *args)
-        ok = bool(np.all(np.isfinite(np.asarray(U)))) and bool(np.all(np.isfinite(np.asarray(X))))
-        if not ok:
-            # Non-finite iterate: restart from a cold guess at the next solve, hold the old plan.
-            new = self.reset().replace(ref_rate=self._interp(rates, [self.shift])[:, 0],
-                                       X_plan=state.X_plan, U_plan=state.U_plan, sol=state.sol)
-            return new, reference
-        Vineq_s, slack_s = self.shift_warm_start(Vineq), self.shift_warm_start(slack)
-        new_state = WBState(
-            sol=Sol(a=U[:, 0, 0], tau=U[:, 0, :wb.NJ], grf=U[:, 0, wb.NJ:]),
-            ref_rate=self._interp(rates, [self.shift])[:, 0],
-            X=self.shift_warm_start(X), U=self.shift_warm_start(U), V=self.shift_warm_start(V), Veq=self.shift_warm_start(Veq),
-            Vineq=Vineq_s, slack=slack_s, reg=reg,
-            X_plan=X, U_plan=U, t_plan=jnp.zeros_like(state.t_plan),
-            n_solves=state.n_solves + 1, dist=dist)
-        return new_state, reference
+            # Zero during steps: the estimate is wheel scrub, which is there only while turning. Held at the value
+            # of the turn before the step, it spun the robot after it (D-59; replaces the hold of D-42).
+            dist = jnp.where(sched["freeze"] > 0.5, 0.0,
+                             self._observer_impl(state.dist, state.X_plan, state.t_plan, x_full, gains))
+        parameter = jnp.concatenate([ground, dist, sched["param"]], axis=-1)
+        if cold:
+            X, U = jnp.broadcast_to(x_full[:, None, :], state.X.shape), state.U
+            mem = self._cold_memory(X, U, parameter)
+            memory = (X, U, mem["V"], mem["Veq"], mem["Vineq"], mem["slack"], mem["reg"])
+        else:
+            memory = (state.X, state.U, state.V, state.Veq, state.Vineq, state.slack, state.reg)
+        solve = self._solve_cold if cold else self._solve
+        X, U, V, Veq, Vineq, slack, reg = solve(reference, parameter, W, x_full, *memory)
+        sh = self.shift_warm_start
+        new = WBState(sol=Sol(a=U[:, 0, 0], tau=U[:, 0, :wb.NJ], grf=U[:, 0, wb.NJ:]),
+                      ref_rate=self._interp(rates, [self.shift])[:, 0],
+                      X=sh(X), U=sh(U), V=sh(V), Veq=sh(Veq), Vineq=sh(Vineq), slack=sh(slack), reg=reg,
+                      X_plan=X, U_plan=U, t_plan=jnp.zeros_like(state.t_plan),
+                      n_solves=state.n_solves + 1, dist=dist)
+        return new, reference, jnp.all(jnp.isfinite(U)) & jnp.all(jnp.isfinite(X))
 
     def _observer_gains(self):
         """[L * I_z, d_max] from the config at every call: runtime inputs of the jitted observer,

@@ -56,6 +56,7 @@ WB_WEIGHT_KEYS = (
     # both wheels are in contact and no CoM target is set, so rolling is unchanged.
     "w_comxy",    # CoM horizontal position to a target (weight shift over the stance wheel) (2)
     "w_swing",    # swing wheel centre to its swing trajectory (3 per wheel)            (6)
+    "w_hold",     # staggered double support: wheel centres stay where they landed (xy)   (4), D-53
 )
 
 # Contact schedule (D-40). Optional block appended to the OCP parameter, per stage k = 0..N:
@@ -68,7 +69,10 @@ N_REF_BASE = 8
 #   [8:10] c_l, c_r   [10] g_com (gate of the CoM target)   [11:13] CoM xy target
 #   [13:16] left wheel centre target   [16:19] right wheel centre target
 #   [19] step mode: 1 during a whole step sequence (hip-roll / symmetry posture terms off, D-42)
-N_REF = 20
+#   [20:22] hold gate of each wheel (targets: the wheel centre targets above), D-53
+#   [22] hip-roll shift   [23:25] left - right difference of hip pitch and knee: the leg posture of a
+#   rolled base or of wheels at different heights (leg_targets in mpc_wrapper_tita_wb, D-58)
+N_REF = 25
 FORCE_SCALE = 1e-2     # swing equality f_i * FORCE_SCALE = 0: N -> the m/s scale of the rolling rows
 
 
@@ -221,8 +225,8 @@ def _yaw(quat):
 
 def residual(model, N, q_nom, omega0, W, reference, x, u, t):
     """Weighted residual r, cost 0.5 r'r. W: vector of sqrt-weights in WB_WEIGHT_KEYS order.
-    reference[t] = [com_z_ref, vcom_ref (3), theta_ref, omega_ref, c_mid_x, c_mid_y] + the stepping
-    block of N_REF (D-40); a reference of only 8 columns means both wheels in contact."""
+    reference[t] = [com_z_ref, vcom_ref (3), theta_ref, omega_ref, base z-axis x, y (0, 0 = level; D-57)]
+    + the stepping block of N_REF (D-40); a reference of only 8 columns means both wheels in contact."""
     ref = reference[t]
     if ref.shape[0] < N_REF:
         ref = jnp.concatenate([ref, jnp.zeros(N_REF - ref.shape[0]).at[0:2].set(1.0)])
@@ -246,13 +250,13 @@ def residual(model, N, q_nom, omega0, W, reference, x, u, t):
         sw[2] * (vcom[:2] - ref[1:3]),
         sw[3] * jnp.array([omega_world[2] - ref[5]]),
         sw[4] * jnp.array([yaw_err]),
-        sw[5] * R[0:2, 2],
+        sw[5] * (R[0:2, 2] - ref[6:8]),
         sw[6] * v[3:5],
         # Hip roll to nominal and left-right symmetry: only while rolling. A weight shift needs the
         # stance hip roll far from nominal and a step is asymmetric (D-40).
-        nominal * sw[7] * (qj[jnp.array([0, 4])] - q_nom[jnp.array([0, 4])]),
+        nominal * sw[7] * (qj[jnp.array([0, 4])] - q_nom[jnp.array([0, 4])] - ref[22]),
         sw[8] * (qj[jnp.array([1, 2, 5, 6])] - q_nom[jnp.array([1, 2, 5, 6])]),
-        nominal * sw[9] * (qj[jnp.array([1, 2])] - qj[jnp.array([5, 6])]),
+        nominal * sw[9] * (qj[jnp.array([1, 2])] - qj[jnp.array([5, 6])] - ref[23:25]),
         sw[10] * dqj[jnp.array(LEG_JOINTS)],
     ])
     # Force reference: the weight shared by the wheels in contact (D-40); m g / 2 each when rolling.
@@ -274,6 +278,8 @@ def residual(model, N, q_nom, omega0, W, reference, x, u, t):
         g_com * sw[15] * (pcom[:2] - ref[11:13]),
         (1.0 - c[0]) * sw[16] * (centres[0] - ref[13:16]),
         (1.0 - c[1]) * sw[16] * (centres[1] - ref[16:19]),
+        ref[20] * sw[17] * (centres[0][:2] - ref[13:15]),
+        ref[21] * sw[17] * (centres[1][:2] - ref[16:18]),
     ])
     # Terminal: capture point of the CoM relative to the support point (linear DCM with the
     # contacts' velocity), as the reduced MPC's terminal condition (D-13). See D-33. The support
@@ -282,10 +288,14 @@ def residual(model, N, q_nom, omega0, W, reference, x, u, t):
     wsum = jnp.maximum(c[0] + c[1], 1e-6)
     c_sup = (c[0] * pts[0] + c[1] * pts[1]) / wsum
     vc_sup = (c[0] * vw[0] + c[1] * vw[1]) / wsum
-    anchor = g_com * ref[11:13] + (1.0 - g_com) * c_sup[:2]
+    # During a step the CoM target replaces the support point only sideways, where the wheels cannot move;
+    # fore-aft the wheels roll, so the condition stays relative to them (else they lurch at lift-off, D-59).
+    side = R[:2, 1] / jnp.sqrt(jnp.dot(R[:2, 1], R[:2, 1]) + 1e-12)
+    anchor = c_sup[:2] + g_com * side * jnp.dot(side, ref[11:13] - c_sup[:2])
     dcm = (pcom[:2] - anchor) + (vcom[:2] - vc_sup[:2]) / omega0
     r_stage = jnp.concatenate([r_state, r_u, r_step, jnp.zeros(2)])
-    r_term = jnp.concatenate([r_state, jnp.zeros(NU + 1), r_step, sw[14] * dcm])
+    any_c = jnp.minimum(c[0] + c[1], 1.0)     # flight (D-59): no support point, no terminal condition
+    r_term = jnp.concatenate([r_state, jnp.zeros(NU + 1), r_step, any_c * sw[14] * dcm])
     return jnp.where(t == N, r_term, r_stage)
 
 

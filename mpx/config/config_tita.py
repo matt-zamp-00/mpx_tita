@@ -91,13 +91,14 @@ W_wb = dict(
     w_tau=1e-4, w_f=1e-6, w_fint=1e-2,
     w_stab=1e4,
     # Stepping (D-40): zero effect while rolling (gated by the contact schedule). Provisional.
-    w_comxy=1e4, w_swing=1e4,
+    w_comxy=1e4, w_swing=1e5, w_hold=1e4,
 )
 wb_contact_T = 0.1          # s, time constant of the contact-height correction in the rolling equality
 wb_joint_margin = 0.02      # rad, joint position limits of the MPC = model range shrunk by this
 wb_tau_max = [100.0] * 8    # N m, |tau| bound (tita.xml actuator ctrlrange / forcerange)
 wb_kp = [40.0, 40.0, 40.0, 0.0, 40.0, 40.0, 40.0, 0.0]   # N m/rad, joint PD to the plan (D-34)
 wb_kd = [2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0]          # N m s/rad
+wb_solver = "fast"          # "fast" = ip_solver_wb.py, real time; "generic" = ip_solver.py, same step (D-56)
 wb_cold_iterations = 30     # SQP iterations of the first solve after a reset
 # Offset-free MPC (D-35): disturbance moment about the base yaw axis (wheel scrub), estimated from
 # the yaw-rate prediction error. Provisional values.
@@ -110,7 +111,17 @@ wb_step_freeze_dist = True  # hold the yaw-disturbance estimate during a step (D
 PRESETS["wb"] = ["mpc_model=wb", "mpc_solver=ip", "height_reference=command"]
 # wb + the tuned weights of the grid (D-38): best tracking (held-out J_track 0.68 vs 0.93 for wb), but
 # v2 177/190 vs 182 for wb (2 fixed / 7 broken, p = 0.18), so wb stays the default. See D-39.
-PRESETS["wb_tracking"] = PRESETS["wb"] + ["W_wb.w_h=6e5", "wb_dist_gain=0.6", "W_wb.w_dq=1"]
+# The last two entries are the faster yaw-rate shaping S2: held-out J2_cmd 0.391 -> 0.234. See D-45, D-49, D-50.
+PRESETS["wb_tracking"] = PRESETS["wb"] + ["W_wb.w_h=6e5", "wb_dist_gain=0.6", "W_wb.w_dq=1",
+                                          "tau_omega=0.15", "alpha_default=3.0"]
+
+# wb for high speed: smooth speed profile, URDF torque limits, command cap. See D-54, D-55.
+#   wb_fast      4.15 m/s cap: the DDT URDF wheel limit (50 rad/s = 4.6 m/s) minus balance headroom
+#   wb_unlocked  5.15 m/s cap: ASSUMES wheels up to ~65 rad/s ("API unlocked" TITA, unverified)
+_WB_SPEED = ["a_prof_max=2.0", "j_prof_max=6.0", "wb_tau_max=[80, 80, 80, 20, 80, 80, 80, 20]",
+             "mu_mpc=0.5"]      # 0.9 planned forces a slippery floor cannot give (D-59)
+PRESETS["wb_fast"] = PRESETS["wb"] + _WB_SPEED + ["v_wheel_cmd_max=4.15"]
+PRESETS["wb_unlocked"] = PRESETS["wb"] + _WB_SPEED + ["v_wheel_cmd_max=5.15"]
 
 dt_sim = 1.0 / simulation_frequency
 dt_wbc = 1.0 / whole_body_frequency
@@ -126,6 +137,9 @@ h_min = 0.28
 h_max = 0.4
 
 a_default = 4.0       # m/s^2
+a_prof_max = None     # m/s^2, acceleration bound of the speed profile ("wb" only); None = off (original)
+j_prof_max = None     # m/s^3, jerk bound of the same profile; None = off (original)
+v_wheel_cmd_max = None  # m/s, cap on the commanded rim speed of the faster wheel ("wb" only); None = off
 tau_v = 0.25          # s; a 1 m/s step peaks at 1/(e*tau) = 1.47 m/s^2
 alpha_default = 1.0   # rad/s^2
 tau_omega = 0.5       # s

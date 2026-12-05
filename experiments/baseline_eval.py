@@ -200,6 +200,28 @@ def nominal_estimate(nominal_model, nominal_data, data):  # See D-07 in docs/DEC
     return nominal_data
 
 
+CURB_TOL = 0.003        # m, how far a wheel may sink below the top of a curb and still count as on it
+
+
+def curb_metrics(model, wheel_ids, wheels):
+    """Curbs (box geoms "step_*") that the robot really climbed: both wheels on top of the same
+    platform at the same time. Surviving is not climbing. See D-51 in docs/DECISIONS.md.
+    wheels: (T, 2, 3) true wheel centres. wheels_x_max / _min: furthest x reached by both wheels."""
+    climbed = []
+    for g in range(model.ngeom):
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or ""
+        if not name.startswith("step_") or len(wheels) == 0:
+            continue
+        pos, size = model.geom_pos[g], model.geom_size[g]   # axis-aligned boxes of the world body
+        inside = np.all(np.abs(wheels[:, :, :2] - pos[:2]) <= size[:2], axis=-1)
+        bottom = wheels[:, :, 2] - model.geom_size[wheel_ids, 0]
+        if np.any(np.all(inside & (bottom >= pos[2] + size[2] - CURB_TOL), axis=1)):
+            climbed.append(name)
+    x = wheels[:, :, 0] if len(wheels) else np.full((1, 2), np.nan)
+    return dict(curbs_climbed=" ".join(climbed),
+                wheels_x_max=float(x.min(axis=1).max()), wheels_x_min=float(x.max(axis=1).min()))
+
+
 def run_episode(mpc, model, scenario, pert=None, state="true"):
     """One episode; returns (metrics dict, trajectory dict). pert: perturbations.Perturbation of
     the simulated robot (None = nominal); the controller always keeps its nominal model.
@@ -234,7 +256,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
     x0 = None
     tita_state = None
 
-    log = {k: [] for k in ("t", "cmd", "v", "w", "com_h", "tilt", "tau", "power", "prof")}
+    log = {k: [] for k in ("t", "cmd", "v", "w", "com_h", "tilt", "tau", "power", "prof", "wheels")}
     # Shaped command profile of the MPC reference generator ([v, acc_v, omega, acc_omega],
     # MPCState.ref_rate): separates the lag of the reference shaping from the controller's
     # own tracking error (rmse_*_prof). See D-24 in docs/DECISIONS.md.
@@ -294,6 +316,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
             log["t"].append(t); log["cmd"].append(cmd); log["v"].append(x0_np[11])
             log["w"].append(x0_np[12]); log["com_h"].append(com_h); log["tilt"].append(tilt)
             log["tau"].append(tau_np); log["power"].append(power); log["prof"].append(prof)
+            log["wheels"].append(data.geom_xpos[contact_ids].copy())   # true wheel centres, for curb_metrics
 
             if not np.all(np.isfinite(tau_np)) or tilt > FALL_TILT_RAD or com_h < FALL_COM_HEIGHT:
                 fell_at = t
@@ -336,6 +359,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
         mpc_ms_p99=float(np.percentile(mpc_t, 99)) if mpc_t.size else float("nan"),
         wbc_ms_mean=float(wbc_t.mean()) if wbc_t.size else float("nan"),
         wbc_ms_p99=float(np.percentile(wbc_t, 99)) if wbc_t.size else float("nan"),
+        **curb_metrics(model, contact_ids, traj["wheels"]),
     )
     return metrics, traj
 

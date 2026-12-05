@@ -14,6 +14,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from mpx.utils.tita_maneuvers import CurbClimber, JumpPlanner
+
 try:
     import glfw
 except ImportError:  # headless use
@@ -107,6 +109,7 @@ class TeleopCommand:
         "7 transform up | 8 transform down | 5 jump | 6 idle (passive)",
         "Up/Down vx | Left/Right yaw | Space stop | PgUp/PgDn height level",
         "Home/End pitch | Insert/Delete roll | 9 level the base",
+        "F8 one wheel on the curb | F9 level up (second wheel)",
     )
 
     def key_callback(self, key: int):
@@ -145,6 +148,10 @@ class TeleopCommand:
             self.request = "transform_up"
         elif key == k.KEY_8:
             self.request = "transform_down"
+        elif key == k.KEY_F8:
+            self.request = "curb_up"
+        elif key == k.KEY_F9:
+            self.request = "curb_level"
         else:
             return
         self._clip()
@@ -181,6 +188,7 @@ class TeleopParams:
     jump_wheel_weight: float = 0.01  # scale of the WBC wheel-task weights during the thrust: at 1 the
                                      # wheel position tasks win over the CoM task while the legs extend
                                      # and the wheel torque spins the robot up (pitch)
+    jump_max_speed: float = 4.2      # m/s, faster jump requests are ignored (tested up to 4 m/s, D-59)
     jump_settle: float = 0.6         # s on the ground after touchdown in "W_standup"
 
 
@@ -190,7 +198,7 @@ class Teleop:
     thrust_acc, reset_mpc) for the caller."""
 
     MODES = ("idle", "transform_up", "standup", "walk", "transform_down",
-             "jump_crouch", "jump_thrust", "jump_flight", "jump_land")
+             "jump_crouch", "jump_thrust", "jump_flight", "jump_land", "jump", "curb_up", "curb_half", "curb_level")
 
     def __init__(self, command: TeleopCommand, params: TeleopParams = TeleopParams(), dt=0.002,
                  start="folded"):
@@ -206,6 +214,10 @@ class Teleop:
         self.pitch = 0.0
         self.reset_mpc = start != "folded"
         self.q_flight = None
+        # Whole-body MPC doing the maneuvers (D-59): set by the simulation loop.
+        self.wb = None            # dict(N, dt, r, measure(), terrain(xy))
+        self.planner = None       # contact schedule of the running maneuver
+        self.climber = None
         self.events = []          # (time, text) log of mode changes
         self.t = 0.0
 
@@ -228,7 +240,7 @@ class Teleop:
         reset, self.reset_mpc = self.reset_mpc, False
         base_rp = np.array([self.roll, self.pitch]) if rp else None
         return "mpc", dict(cmd=np.array([vx, 0.0, wz, h]), phase=phase, base_rp=base_rp,
-                           com_z_ref=com_z_ref, thrust_acc=thrust_acc, reset_mpc=reset)
+                           com_z_ref=com_z_ref, thrust_acc=thrust_acc, reset_mpc=reset, planner=self.planner)
 
     # ---- one physics step ----------------------------------------------------------------
     def step(self, q, dq, com_h, com_vz, speed, wheels_in_contact):
@@ -242,6 +254,7 @@ class Teleop:
 
         # Requests accepted in each mode (the others are dropped, as on the robot).
         if req == "idle":
+            self.planner = self.climber = None
             self._enter("idle")
         elif req == "transform_up" and self.mode == "idle":
             self._enter("transform_up", q)
@@ -251,8 +264,16 @@ class Teleop:
             c.level_pose()
             self._enter("transform_down", q)
             self.q_start = None                       # set when the joint PD fold starts
-        elif req == "jump" and self.mode == "walk":
+        elif req == "jump" and self.mode == "walk" and abs(speed) <= p.jump_max_speed + 0.1:
             self._enter("jump_crouch")
+        elif req == "curb_up" and self.mode == "walk" and self.wb is not None:
+            c.stop()
+            c.level_pose()
+            self.climber = CurbClimber(self.wb["N"], self.wb["dt"], self.wb["r"], self.wb.get("curb_params"))
+            self._enter("curb_up")
+        elif req == "curb_level" and self.mode == "curb_half":
+            self.climber.level_up(self.t)
+            self._enter("curb_level")
 
         # Roll/pitch references follow the command with a rate limit (D-20), only while walking.
         target_r, target_p = (c.roll, c.pitch) if self.mode == "walk" else (0.0, 0.0)
@@ -310,6 +331,10 @@ class Teleop:
             if (abs(self.h_ref - p.jump_crouch) < 1e-9 and com_h < p.jump_crouch + 0.01
                     and abs(com_vz) < 0.05) or self.t_mode > 3.0:
                 self.z0 = com_h
+                if self.wb is not None:
+                    self.planner = JumpPlanner(self.wb["N"], self.wb["dt"], self.wb["r"], com_h, acc=p.jump_acc)
+                    self._enter("jump")
+                    return self._mpc(c.vx, c.wz, self.h_ref)
                 self._enter("jump_thrust")
             return self._mpc(c.vx, c.wz, self.h_ref)
 
@@ -344,5 +369,36 @@ class Teleop:
             if self.t_mode > p.jump_settle:
                 self._enter("walk")
             return self._mpc(c.vx, c.wz, self.h_ref, phase="W_standup", rp=False)
+
+        if m == "jump":          # whole-body MPC: thrust, flight and landing in one schedule (D-59)
+            if self.planner.done(self.t):
+                self.h_ref, self.planner = com_h, None
+                self._enter("walk")
+            return self._mpc(c.vx, c.wz, self.h_ref)
+
+        if m in ("curb_up", "curb_half", "curb_level"):      # D-58, D-59
+            cl = self.climber
+            self.h_ref = rate_limit(self.h_ref, cl.p.height, p.height_rate, self.dt)
+            vx = wz = 0.0
+            if cl.phase == "approach":
+                if round(self.t / self.dt) % 10 == 0:
+                    self.v_app = cl.approach(self.t, self.wb["measure"](), self.wb["terrain"], speed, com_h)
+                vx, wz = getattr(self, "v_app", (0.0, 0.0))
+                if cl.phase == "no curb":
+                    self._enter("walk")
+            if cl.phase != "approach":
+                self.planner = cl.planner if cl.phase != "no curb" else None
+            cl.update(self.t)
+            if cl.phase == "half" and m == "curb_up":
+                g = self.wb["measure"]().ground
+                if abs(g[0] - g[1]) > 0.5 * cl.h:            # one wheel is really on the curb
+                    self._enter("curb_half")
+                else:                                         # missed the edge: back to driving
+                    self.planner = self.climber = None
+                    self._enter("walk")
+            elif cl.phase == "done":
+                self.planner = self.climber = None
+                self._enter("walk")
+            return self._mpc(vx, wz, self.h_ref)
 
         raise RuntimeError(m)

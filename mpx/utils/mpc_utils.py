@@ -293,7 +293,12 @@ def reference_generator_dfcip_online(
     rate0: jax.Array,
     height_reference: str = "measured",
     speed_reference: str = "measured",
+    a_prof_max: float = None,
+    j_prof_max: float = None,
 ):
+    # a_prof_max, j_prof_max: bounds on the acceleration and jerk of the forward-speed profile (None =
+    # unbounded, original). Jerk: the wheels of a balancing robot lead the CoM by (h/g) a, so a speed
+    # profile with jerk j asks for a wheel speed offset (h/g) j from the CoM speed (a kick at braking onset).
     # speed_reference: "measured" (original) = the forward-speed and yaw-rate references start each
     # solve from the measured v / omega and move towards the command profile with slope <= a_default /
     # alpha_default, so a speed runaway drags the reference with it; "command" = the command profile
@@ -360,14 +365,18 @@ def reference_generator_dfcip_online(
             m * grav / 2.0,
         ])
 
-    def second_order(rate, acc, target, tau):
+    def second_order(rate, acc, target, tau, acc_max=None, jerk_max=None):
         acc_next = acc + dt * ((target - rate) / tau**2 - 2.0 * acc / tau)
+        if jerk_max is not None:     # no overshoot if jerk_max >= 0.37 acc_max / tau (jerk of the final decay)
+            acc_next = jnp.clip(acc_next, acc - jerk_max * dt, acc + jerk_max * dt)
+        if acc_max is not None:      # saturated: still no overshoot (critically damped from e = 2 tau a)
+            acc_next = jnp.clip(acc_next, -acc_max, acc_max)
         return rate + acc_next * dt, acc_next
 
     def scan_step(carry, _):
         p_xy, z, theta, v, vz, omega, v_prof, acc_v, omega_prof, acc_omega = carry
 
-        v_prof_next, acc_v_next = second_order(v_prof, acc_v, v_des, tau_v)
+        v_prof_next, acc_v_next = second_order(v_prof, acc_v, v_des, tau_v, a_prof_max, j_prof_max)
         v_next = move_towards(v, v_prof_next, a_default * dt)
 
         vz_target = z_position_gain * (z_com_ref - z)
