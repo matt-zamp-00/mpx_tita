@@ -80,6 +80,7 @@ class CurbParams:
     xy_window: tuple = (0.4, 0.85) # swing fractions of the horizontal motion: lift first, then move (D-61)
     xy_window2: tuple = (0.15, 0.8)  # level-up step: early forward motion, its reach is long (D-63)
     t_swing2: float = None         # level-up step: its own swing time; None = t_swing (D-63)
+    hold2: bool = False            # level-up step: hold the stance wheel where it lifted off (D-66)
     split_hold: bool = False       # staggered stance: CoM over the stance wheel before the second lift-off (D-53, D-61)
 
 
@@ -144,7 +145,7 @@ class CurbClimber:
         mid = 0.5 * (self.edge[0] + self.edge[1])
         self._add(t + 0.05, 0, self.p.land2, v_fwd=self.p.v2, com_end=tuple(mid + self.p.end2 * self.fwd),
                   xy_window=self.p.xy_window2, t_swing=self.p.t_swing2 or self.p.t_swing,
-                  shift_y=self.p.shift_y if self.p.shift_y2 is None else self.p.shift_y2)
+                  shift_y=self.p.shift_y if self.p.shift_y2 is None else self.p.shift_y2, hold_stance=self.p.hold2)
         self.phase = "step2"
 
     def update(self, t):

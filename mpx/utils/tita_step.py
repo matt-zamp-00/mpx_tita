@@ -70,6 +70,8 @@ class Step:
     v_fwd: float = 0.0             # forward CoM speed at lift-off and during the swing (m/s), see D-58
     com_end: tuple = None          # CoM xy at the end of the step (forward part used); None = new contact midpoint
     xy_window: tuple = None        # swing fractions of the horizontal motion; None = StepPlanner.xy_window (D-63)
+    hold_stance: bool = False      # from lift-off to the step's end, the stance wheel is held (w_hold) where it lifted off (D-66)
+    stance_c: object = None        # stance wheel centre latched at lift-off (hold_stance)
     latch: dict = field(default_factory=dict)
     land: dict = field(default_factory=dict)   # current landing estimate (capture-point correction)
 
@@ -256,6 +258,7 @@ class StepPlanner:
         com_xy = np.tile(meas.com[:2], (N1, 1))
         com_v = np.zeros((N1, 2))
         p_sw = np.tile(meas.centres.reshape(-1), (N1, 1))
+        stance_hold = np.zeros((N1, 2))
         active = False
         for st in self.steps:
             if st.t1 <= t_now or st.t0 > t_now + self.N * self.dt:
@@ -276,6 +279,11 @@ class StepPlanner:
                 g_com[k] = 1.0
                 tau = tk - {"shift": st.t0, "swing": st.t_lift, "unshift": st.t_land}[ph]
                 com_xy[k], com_v[k] = self._com(st, lat, ph, tau, land_xy)
+                if st.hold_stance and ph != "shift":     # D-66: the stance wheel must not roll back off the curb
+                    if t_now >= st.t_lift and st.stance_c is None:
+                        st.stance_c = meas.centres[st.stance].copy()
+                    stance_hold[k, st.stance] = 1.0
+                    p_sw[k, 3 * st.stance:3 * st.stance + 3] = meas.centres[st.stance] if st.stance_c is None else st.stance_c
                 if ph == "swing":
                     c[k, sw] = 0.0
                     zg[k, sw] = land_z
@@ -305,7 +313,7 @@ class StepPlanner:
         if started and not self.open_end and self.settle > 0.0 and t_end <= t_now < t_end + self.settle:   # D-46
             in_sequence, mode = True, 1.0 - (t_now - t_end) / self.settle
         theta = np.full(N1, self.heading) if in_sequence else None
-        hold = self._split_hold(t_now, meas, c, p_sw, g_com, com_xy, com_v, t_end)
+        hold = np.maximum(self._split_hold(t_now, meas, c, p_sw, g_com, com_xy, com_v, t_end), stance_hold)
         active = active or bool(hold.any())
         return dict(c=c, zg=zg, g_com=g_com, com_xy=com_xy, com_vxy=com_v if active else None, hold=hold,
                     p_swing=p_sw, com_z=com_z, theta=theta, step_mode=mode * float(self.step_mode))
