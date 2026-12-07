@@ -11,6 +11,7 @@ The robot starts folded on the ground (as the real one does). Keys (click the vi
     PgUp/PgDn CoM height level (0.28 / 0.34 / 0.40 m)
     Home/End pitch   Insert/Delete roll   9 level the base
     F8 put one wheel on the curb ahead   F9 level up: bring the other wheel
+    F10 jump onto the curb / over the obstacle ahead (D-67)
 Headless check of a scripted sequence: --script "7@0.5,5@12,8@16" --duration 22 (key@time).
 Design decisions: D-19 ... D-23, D-57 ... D-59 in docs/DECISIONS.md (thesis repository).
 """
@@ -126,6 +127,12 @@ def run_wb(args, params):
         print(f"simulated {sim.data.time:.1f} s, {'FELL' if fell else 'no fall'}, max tilt {max(r['tilt'] for r in log):.0f} deg")
         for e in sim.tele.events:
             print("  t=%.2f -> %s" % e)
+        last = log[-1]
+        print(f"end: x {last['x']:.2f} m, ground under the wheels {last['ground']}, tilt {last['tilt']:.1f} deg")
+        if args.log:
+            keys = ("t", "h", "z", "v", "x", "roll", "pitch", "yaw", "tilt")
+            np.savez(args.log, **{k: np.array([r[k] for r in log]) for k in keys},
+                     ground=np.array([r["ground"] for r in log]), events=np.array(sim.tele.events, dtype=object))
         return
     data, cmd = sim.data, sim.cmd
     with open_viewer(model, data, cmd.key_callback) as viewer:

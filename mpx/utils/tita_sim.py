@@ -9,7 +9,7 @@ import mpx.utils.tita_step as ts
 from mpx.utils.teleop import DDT, Teleop, TeleopCommand, TeleopParams, joint_pd
 
 KNEE_KEEP = -0.80     # rad; knee limit -0.70, MPC margin 0.02 (D-57)
-KEYS = {"5": "jump", "6": "idle", "7": "transform_up", "8": "transform_down", "F8": "curb_up", "F9": "curb_level"}
+KEYS = {"5": "jump", "6": "idle", "7": "transform_up", "8": "transform_down", "F8": "curb_up", "F9": "curb_level", "F10": "jump_over"}
 
 
 class TitaSim:
@@ -25,6 +25,7 @@ class TitaSim:
         self.base_weights, self.base_kp = dict(wb.base_weights), list(wb.base_kp)
         self.step_weights = {}                    # MPC weights replaced during a step sequence (D-61)
         self.curb_params = None                   # tita_maneuvers.CurbParams for F8 / F9 (None = defaults)
+        self.jump_params = None                   # tita_maneuvers.JumpParams for F10 (None = defaults, D-67)
 
     # ---- state ---------------------------------------------------------------------------------
     def reset(self, start="folded", qpos_offset=None):
@@ -51,7 +52,8 @@ class TitaSim:
             self.cmd.vx_max, self.cmd.vx_step = cap, 0.25
         self.tele = Teleop(self.cmd, self.params, dt=m.opt.timestep, start=start)
         self.tele.wb = dict(N=self.wb.N, dt=self.cfg.dt_mpc, r=self.cfg.wheel_radius,
-                            measure=self.measure, terrain=self.terrain, curb_params=self.curb_params)
+                            measure=self.measure, terrain=self.terrain, curb_params=self.curb_params,
+                            jump_params=self.jump_params)
         self.k, self.theta, self.tau, self.last, self.state = 0, 0.0, np.zeros(m.nu), "pd", None
         self.latency, self.queue = 0, []          # physics steps between a torque and its application
         self.push = None                          # optional function t -> force on the base (6,)

@@ -3,7 +3,7 @@ one wheel at a time. See D-58, D-59 in docs/DECISIONS.md (thesis repo).
 
 Both return the schedule dict of tita_step.StepPlanner.schedule, so the MPC itself is unchanged.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -157,3 +157,266 @@ class CurbClimber:
                 self.planner.open_end = False
                 if t >= last.t1 + self.planner.settle:
                     self.phase = "done"
+
+
+# ---- Jumping onto a curb or over an obstacle (D-67) ----------------------------------------------------------
+
+@dataclass
+class JumpParams:
+    crouch: float = 0.24           # m, CoM height above the ground at the start of the thrust
+    acc: float = 6.0               # m/s^2, upward CoM acceleration of the thrust
+    z_takeoff: float = 0.39        # m, CoM height at take-off: the knees straighten at ~0.42 m (D-23)
+    tuck: float = 0.22             # m, CoM height above the wheel bottoms with the legs pulled up in flight
+    t_tuck: float = 0.10           # s, time to pull the legs up after take-off
+    t_ext: float = 0.08            # s, time to extend them again before touchdown
+    z_land: float = 0.30           # m, CoM height above the landing ground at touchdown
+    z_end: float = 0.34            # m, CoM height above the landing ground at the end of the landing
+    t_land: float = 0.35           # s, landing (touchdown -> z_end)
+    margin: float = 0.03           # m, vertical clearance of the wheel bottoms over the top
+    gap: float = 0.03              # m, horizontal clearance of the wheels from the face at the rise
+    land_past: float = 0.08        # m, wheel contacts at least this far past the edge at touchdown (curb)
+    v_min: float = 0.8             # m/s, slowest run-up; faster when the geometry needs it
+    v_max: float = 1.6             # m/s; 19 cm needs 2.0 m/s and fell short in all 4 tries (D-67)
+    min_top: float = 0.06          # m, lower rises are left to stepping (F8/F9): at 5 cm the jump pitched 37-57 deg
+    look_ahead: float = 2.5        # m, how far ahead the obstacle is looked for
+    min_h: float = 0.015           # m, smallest rise treated as an obstacle
+    stop_decel: float = 2.0        # m/s^2, speed command ramp down after the landing
+    thrusts: tuple = ((6.0, 0.24), (6.0, 0.22))   # (acc, crouch) tried in order; 0.22 m clears 17 cm (D-67)
+    v_pref: float = 1.4            # m/s, a thrust whose run-up is faster than this is passed over for the next
+    a_runup: float = 1.5           # m/s^2, acceleration assumed when checking the run-up length (the command
+                                   # ramps at 3 m/s^2; the MPC follows it with a lag)
+
+
+def profile_ahead(terrain, meas, p):
+    """Terrain along the heading from each wheel contact: distance to the first rise, its top height, and
+    (for an obstacle that ends within look_ahead) its length and the height behind it. None = nothing ahead.
+    Lengths are along the heading; JumpClimber.plan projects them on the normal of the rise.
+    terrain(xy) -> z is privileged information in simulation (D-40)."""
+    fwd = np.array([np.cos(meas.yaw), np.sin(meas.yaw)])
+    g0 = float(np.mean(meas.ground))
+    s = np.arange(0.0, p.look_ahead, 0.01)
+    d, top, length, after = [], [], [], []
+    for i in range(2):
+        zi = np.array([terrain(meas.contacts[i, :2] + x * fwd) for x in s]) - g0
+        up = np.nonzero(zi > p.min_h)[0]
+        if len(up) == 0 or up[0] == 0:
+            return None
+        k = int(up[0])
+        end = np.nonzero(zi[k:] <= p.min_h)[0]
+        n = int(end[0]) if len(end) else len(zi) - k
+        d.append(s[k])
+        top.append(float(np.max(zi[k:k + n])))
+        length.append(n * 0.01 if len(end) else None)
+        after.append(float(zi[k + n]) if len(end) else float(np.median(zi[k:])))
+    if None in length:                                   # rises and stays up (for at least one wheel): a curb
+        return dict(d=np.array(d), top=max(top), length=None, after=float(np.mean(after)), fwd=fwd)
+    return dict(d=np.array(d), top=max(top), length=float(np.mean(length)), after=float(np.mean(after)), fwd=fwd)
+
+
+class JumpOverPlanner:
+    """Run-up at constant speed, thrust at constant CoM acceleration, ballistic flight with the legs pulled up
+    and extended again for touchdown, landing on the ground behind the rise (curb top or floor).
+
+    Times s are measured from the start of the thrust. b(s) is the height of the wheel bottoms above the
+    take-off ground, c(s) the CoM height, L(s) = c(s) - b(s) the leg length (CoM above the wheel bottoms)."""
+
+    def __init__(self, N, dt, wheel_radius, p, top, dz_land, length=None, grav=9.81):
+        self.N, self.dt, self.r, self.g, self.p = N, dt, wheel_radius, grav, p
+        self.top, self.dz, self.length = top, dz_land, length
+        self.t_th = float(np.sqrt(2.0 * (p.z_takeoff - p.crouch) / p.acc))
+        self.v = p.acc * self.t_th
+        # Touchdown: the CoM, falling, reaches dz + z_land (larger root).
+        a, b, c = -0.5 * grav, self.v, p.z_takeoff - dz_land - p.z_land
+        disc = b * b - 4 * a * c
+        self.ok = disc > 0
+        if not self.ok:
+            return
+        self.s_td = (-b - np.sqrt(disc)) / (2 * a)
+        sg = np.arange(0.0, self.s_td + 1e-9, 0.001)
+        cg = p.z_takeoff + self.v * sg - 0.5 * grav * sg * sg
+        Lg = np.array([self.leg(x) for x in sg])
+        bg = cg - Lg
+        clear = np.nonzero(bg >= top + p.margin)[0]
+        self.ok = len(clear) > 0
+        if not self.ok:
+            return
+        self.s_c, self.s_e = sg[clear[0]], sg[clear[-1]]
+        # Horizontal: the wheels must be over the rise from s_c on, and past it (curb: on top by land_past;
+        # obstacle: beyond its far end) at touchdown (curb) or by s_e (obstacle).
+        need = (self.r + p.gap + p.land_past) / (self.s_td - self.s_c) if length is None else \
+            (2.0 * (self.r + p.gap) + length) / max(self.s_e - self.s_c, 1e-3)
+        self.vx = float(np.clip(max(p.v_min, need), p.v_min, p.v_max))
+        self.ok = need <= p.v_max
+        # Distance from a wheel contact to the rise at the start of the thrust.
+        self.d_trig = self.vx * (self.t_th + self.s_c) + self.r + p.gap
+        self.clear_min = float(bg[clear[0]:clear[-1] + 1].min()) if len(clear) else np.nan
+        self.t0, self.fl = None, None
+
+    def leg(self, s):
+        """Leg length (CoM above the wheel bottoms) in flight: z_takeoff -> tuck -> z_land."""
+        p = self.p
+        if s < p.t_tuck:
+            return hermite(p.z_takeoff, 0.0, p.tuck, 0.0, p.t_tuck, s)[0]
+        if s < self.s_td - p.t_ext:
+            return p.tuck
+        return hermite(p.tuck, 0.0, p.z_land, 0.0, p.t_ext, s - (self.s_td - p.t_ext))[0]
+
+    def summary(self):
+        if not self.ok:
+            return "infeasible"
+        return (f"thrust {self.t_th:.3f} s, vz {self.v:.2f} m/s, touchdown {self.s_td:.3f} s after take-off, wheels over "
+                f"{self.top + self.p.margin:.3f} m from {self.s_c:.3f} to {self.s_e:.3f} s, run-up {self.vx:.2f} m/s, "
+                f"thrust {self.d_trig:.3f} m before the rise")
+
+    def t_touch(self):
+        """Touchdown time from the start of the thrust (planned, or re-planned at take-off)."""
+        return self.t_th + self.s_td if self.fl is None else self.fl["s0"] + self.fl["td"]
+
+    def done(self, t):
+        return self.t0 is not None and t >= self.t0 + self.t_touch() + self.p.t_land
+
+    def anchor(self, s, meas):
+        """Re-plan the flight from the measured CoM at take-off: the flight is ballistic, so this prediction is
+        exact, while the thrust leaves the robot lower and slower than planned (the CoM lags its reference).
+        The legs are then extended for touchdown when the CoM really reaches the landing height (D-67)."""
+        p, g = self.p, self.g
+        z, vz = float(meas.com[2]) - self.ground, float(meas.vcom[2])
+        L0 = float(meas.com[2] - np.mean(meas.contacts[:, 2]))
+        apex = z + max(vz, 0.0) ** 2 / (2 * g)
+        zl = min(p.z_land, max(apex - self.dz - 0.01, p.tuck))       # a low jump lands on shorter legs
+        td = (vz + np.sqrt(max(vz * vz + 2 * g * (z - self.dz - zl), 0.0))) / g
+        self.fl = dict(s0=s, z=z, vz=vz, L0=L0, td=float(td), zl=zl, apex=apex)
+
+    def com(self, s):
+        """CoM height above the take-off ground and its vertical speed at time s."""
+        p = self.p
+        if s < self.t_th and (self.fl is None or s < self.fl["s0"]):
+            return p.crouch + 0.5 * p.acc * s * s, p.acc * s
+        if self.fl is None:
+            z0, v0, s0, td, zl = p.z_takeoff, self.v, self.t_th, self.s_td, p.z_land
+        else:
+            f = self.fl
+            z0, v0, s0, td, zl = f["z"], f["vz"], f["s0"], f["td"], f["zl"]
+        tau = s - s0
+        if tau < td:
+            return z0 + v0 * tau - 0.5 * self.g * tau * tau, v0 - self.g * tau
+        return hermite(self.dz + zl, v0 - self.g * td, self.dz + p.z_end, 0.0, p.t_land, tau - td)
+
+    def leg_fl(self, tau):
+        """Leg length in the re-planned flight, tau from the anchor."""
+        p, f = self.p, self.fl
+        t_ext0 = max(min(p.t_tuck, f["td"]), f["td"] - p.t_ext)
+        if tau < min(p.t_tuck, t_ext0):
+            return hermite(f["L0"], 0.0, p.tuck, 0.0, p.t_tuck, tau)[0]
+        if tau < t_ext0:
+            return p.tuck
+        Ls = hermite(f["L0"], 0.0, p.tuck, 0.0, p.t_tuck, min(t_ext0, p.t_tuck))[0] if t_ext0 < p.t_tuck else p.tuck
+        return hermite(Ls, 0.0, f["zl"], 0.0, max(f["td"] - t_ext0, 1e-3), tau - t_ext0)[0]
+
+    def wheel(self, s):
+        """Wheel-bottom height above the take-off ground at time s (on the ground: 0 before, dz after)."""
+        if s <= self.t_th and (self.fl is None or s < self.fl["s0"]):
+            return 0.0
+        if s >= self.t_touch():
+            return self.dz
+        if self.fl is None:
+            return self.com(s)[0] - self.leg(s - self.t_th)
+        return self.com(s)[0] - self.leg_fl(s - self.fl["s0"])
+
+    def schedule(self, t, meas):
+        if self.t0 is None:
+            self.t0, self.fl = t, None
+            self.ground = float(np.mean(meas.ground))
+        s = t - self.t0
+        if self.fl is None and s >= self.t_th:
+            self.anchor(s, meas)
+        t_touch = self.t_touch()
+        in_air = self.t_th < s < t_touch
+        if in_air and s > self.fl["s0"] + 0.6 * self.fl["td"] and any(meas.on):  # early touchdown: land now
+            self.fl["td"] = s - self.fl["s0"]
+        elif t_touch <= s < t_touch + 0.1 and not any(meas.on):                  # late touchdown: wait for it
+            self.fl["td"] = s - self.fl["s0"] + 1e-6
+        t_touch = self.t_touch()
+        N1 = self.N + 1
+        sk = s + self.dt * np.arange(N1)
+        zv = np.array([self.com(x) for x in sk])
+        c = np.where((sk > self.t_th) & (sk < t_touch), 0.0, 1.0)
+        fwd = np.array([np.cos(meas.yaw), np.sin(meas.yaw)])
+        p_sw = np.zeros((N1, 6))
+        for i in range(2):
+            lat = meas.centres[i, :2] - meas.com[:2]
+            lat = lat - np.dot(lat, fwd) * fwd
+            p_sw[:, 3 * i:3 * i + 2] = meas.com[:2] + np.outer(self.dt * np.arange(N1), meas.vcom[:2]) + lat
+            p_sw[:, 3 * i + 2] = self.ground + np.array([self.wheel(x) for x in sk]) + self.r
+        zg = np.where(sk[:, None] < 0.5 * (self.t_th + t_touch), self.ground, self.ground + self.dz) * np.ones((N1, 2))
+        if s < self.t_th:
+            zg[0] = meas.ground
+        return dict(c=np.stack([c, c], axis=1), zg=zg, g_com=np.zeros(N1), com_xy=np.zeros((N1, 2)), com_vxy=None,
+                    hold=np.zeros((N1, 2)), p_swing=p_sw, com_z=self.ground + zv[:, 0], com_vz=zv[:, 1], theta=None,
+                    step_mode=0.0)
+
+
+class JumpClimber:
+    """run-up (crouch, drive square to the rise at the planned speed) -> jump (JumpOverPlanner) -> done."""
+
+    def __init__(self, N, dt, wheel_radius, params=None):
+        self.N, self.dt, self.r = N, dt, wheel_radius
+        self.p = params or JumpParams()
+        self.phase, self.planner, self.info = "scan", None, ""
+
+    def plan(self, terrain, meas):
+        pr = profile_ahead(terrain, meas, self.p)
+        if pr is None:
+            self.phase = "nothing ahead"
+            return
+        if pr["top"] < self.p.min_top:
+            self.phase, self.info = "too low", f"rise {pr['top']:.3f} m: too low to jump, use F8/F9"
+            return
+        # The run-up goes square to the rise: its normal from the two edge points found along the heading.
+        edge = [meas.contacts[i, :2] + d * pr["fwd"] for i, d in enumerate(pr["d"])]
+        tang = edge[0] - edge[1]
+        n = np.array([tang[1], -tang[0]]) / max(np.linalg.norm(tang), 1e-6)
+        self.fwd = n if np.dot(n, pr["fwd"]) > 0 else -n
+        self.edge = edge
+        if pr["length"] is not None:
+            pr["length"] *= abs(float(np.dot(self.fwd, pr["fwd"])))
+        # The gentlest thrust whose run-up is not faster than v_pref; deeper crouches only when needed (D-67).
+        for acc, crouch in self.p.thrusts:
+            q = replace(self.p, acc=acc, crouch=crouch)
+            self.planner = JumpOverPlanner(self.N, self.dt, self.r, q, pr["top"], pr["after"], pr["length"])
+            if self.planner.ok and self.planner.vx <= self.p.v_pref:
+                break
+        self.p = self.planner.p
+        self.info = (f"{'curb' if pr['length'] is None else 'obstacle %.2f m long' % pr['length']} {pr['top']:.3f} m "
+                     f"high: " + self.planner.summary())
+        self.phase = "runup" if self.planner.ok else "infeasible"
+
+    def distance(self, meas):
+        """Distance from the wheel contacts to the rise along the run-up direction (the nearer wheel)."""
+        return min(float(np.dot(self.edge[i] - meas.contacts[i, :2], self.fwd)) for i in range(2))
+
+    def runup(self, meas, speed, com_h):
+        """(vx, wz, h) commands of the run-up; switches to "jump" at the take-off distance."""
+        pl, p = self.planner, self.p
+        d = self.distance(meas)
+        heading = np.arctan2(*self.fwd[::-1]) - meas.yaw
+        heading = (heading + np.pi) % (2 * np.pi) - np.pi
+        run = pl.d_trig + pl.vx ** 2 / (2.0 * p.a_runup) + 0.1          # distance needed to reach the speed
+        if self.phase == "runup" and not getattr(self, "started", False):
+            if d < run and not getattr(self, "backed", False):           # too close: back up first
+                self.phase = "backup"
+            else:
+                self.started = True
+        if self.phase == "backup":
+            if d >= run + 0.05:
+                self.backed, self.phase = True, "runup"
+                self.started = abs(speed) < 0.05
+            return (-0.6 if d < run + 0.05 else 0.0), float(np.clip(2.0 * heading, -0.5, 0.5)), p.crouch
+        if not self.started:                                              # stop after backing up, then run
+            self.started = abs(speed) < 0.05
+            return 0.0, float(np.clip(2.0 * heading, -0.5, 0.5)), p.crouch
+        if d <= pl.d_trig:
+            ready = abs(speed - pl.vx) < 0.15 and com_h < p.crouch + 0.015 and abs(heading) < 0.08
+            self.phase = "jump" if ready else "aborted"
+            self.miss = dict(d=d, speed=speed, com_h=com_h, heading=heading)
+        return pl.vx, float(np.clip(2.0 * heading, -0.5, 0.5)), p.crouch

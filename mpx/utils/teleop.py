@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from mpx.utils.tita_maneuvers import CurbClimber, JumpPlanner
+from mpx.utils.tita_maneuvers import CurbClimber, JumpClimber, JumpPlanner
 
 try:
     import glfw
@@ -109,7 +109,7 @@ class TeleopCommand:
         "7 transform up | 8 transform down | 5 jump | 6 idle (passive)",
         "Up/Down vx | Left/Right yaw | Space stop | PgUp/PgDn height level",
         "Home/End pitch | Insert/Delete roll | 9 level the base",
-        "F8 one wheel on the curb | F9 level up (second wheel)",
+        "F8 one wheel on the curb | F9 level up (second wheel) | F10 jump onto the curb / over the obstacle ahead",
     )
 
     def key_callback(self, key: int):
@@ -152,6 +152,8 @@ class TeleopCommand:
             self.request = "curb_up"
         elif key == k.KEY_F9:
             self.request = "curb_level"
+        elif key == k.KEY_F10:
+            self.request = "jump_over"
         else:
             return
         self._clip()
@@ -198,7 +200,7 @@ class Teleop:
     thrust_acc, reset_mpc) for the caller."""
 
     MODES = ("idle", "transform_up", "standup", "walk", "transform_down",
-             "jump_crouch", "jump_thrust", "jump_flight", "jump_land", "jump", "curb_up", "curb_half", "curb_level")
+             "jump_crouch", "jump_thrust", "jump_flight", "jump_land", "jump", "curb_up", "curb_half", "curb_level", "jump_over")
 
     def __init__(self, command: TeleopCommand, params: TeleopParams = TeleopParams(), dt=0.002,
                  start="folded"):
@@ -271,6 +273,17 @@ class Teleop:
             c.level_pose()
             self.climber = CurbClimber(self.wb["N"], self.wb["dt"], self.wb["r"], self.wb.get("curb_params"))
             self._enter("curb_up")
+        elif req == "jump_over" and self.mode == "walk" and self.wb is not None:      # D-67
+            c.stop()
+            c.level_pose()
+            self.climber = JumpClimber(self.wb["N"], self.wb["dt"], self.wb["r"], self.wb.get("jump_params"))
+            self.climber.plan(self.wb["terrain"], self.wb["measure"]())
+            self.events.append((round(self.t, 3), self.climber.info or self.climber.phase))
+            self.v_cmd = speed
+            if self.climber.phase == "runup":
+                self._enter("jump_over")
+            else:
+                self.climber = None
         elif req == "curb_level" and self.mode == "curb_half":
             self.climber.level_up(self.t)
             self._enter("curb_level")
@@ -375,6 +388,33 @@ class Teleop:
                 self.h_ref, self.planner = com_h, None
                 self._enter("walk")
             return self._mpc(c.vx, c.wz, self.h_ref)
+
+        if m == "jump_over":                                  # D-67
+            cl = self.climber
+            if cl.phase in ("runup", "backup"):
+                if round(self.t / self.dt) % 2 == 0:
+                    self.jo_cmd = cl.runup(self.wb["measure"](), speed, com_h)
+                vx, wz, h = getattr(self, "jo_cmd", (self.v_cmd, 0.0, cl.p.crouch))
+                self.v_cmd = rate_limit(self.v_cmd, vx, 3.0, self.dt)     # m/s^2, run-up acceleration
+                self.h_ref = rate_limit(self.h_ref, h, 2 * p.height_rate, self.dt)
+                if cl.phase == "jump":
+                    self.planner = cl.planner
+                    self.events.append((round(self.t, 3), "take-off"))
+                elif cl.phase == "aborted":
+                    self.events.append((round(self.t, 3), f"aborted {cl.miss}"))
+                    self.climber = None
+                    self._enter("walk")
+                return self._mpc(self.v_cmd, wz, self.h_ref)
+            pl = cl.planner
+            if pl.t0 is not None and self.t > pl.t0 + pl.t_touch():            # after touchdown: brake
+                self.v_cmd = rate_limit(self.v_cmd, 0.0, cl.p.stop_decel, self.dt)
+            if pl.done(self.t):
+                f = pl.fl or {}
+                self.events.append((round(self.t, 3), "flight " + " ".join(f"{k} {v:.3f}" for k, v in f.items())))
+                self.h_ref, self.planner, self.climber = com_h, None, None
+                self.cmd.vx = 0.0                        # the operator takes over from a stop command
+                self._enter("walk")
+            return self._mpc(self.v_cmd, 0.0, self.h_ref)
 
         if m in ("curb_up", "curb_half", "curb_level"):      # D-58, D-59
             cl = self.climber
