@@ -183,6 +183,10 @@ class JumpParams:
     stop_decel: float = 2.0        # m/s^2, speed command ramp down after the landing
     thrusts: tuple = ((6.0, 0.24), (6.0, 0.22))   # (acc, crouch) tried in order; 0.22 m clears 17 cm (D-67)
     v_pref: float = 1.4            # m/s, a thrust whose run-up is faster than this is passed over for the next
+    obstacle_weights: tuple = (("w_swing", 1e4),)  # MPC weights while jumping over an obstacle: wheel tracking
+                                   # 1e5 -> 1e4, the body pitched over in the longer flight; on curbs 1e5 stays (D-68)
+    tuck_past: bool = False        # obstacle: keep the legs pulled up until the wheels are past its far end (D-68)
+    xy_takeoff: bool = False       # in flight: wheel targets keep their take-off offset from the CoM (D-68)
     a_runup: float = 1.5           # m/s^2, acceleration assumed when checking the run-up length (the command
                                    # ramps at 3 m/s^2; the MPC follows it with a lag)
 
@@ -285,7 +289,22 @@ class JumpOverPlanner:
         apex = z + max(vz, 0.0) ** 2 / (2 * g)
         zl = min(p.z_land, max(apex - self.dz - 0.01, p.tuck))       # a low jump lands on shorter legs
         td = (vz + np.sqrt(max(vz * vz + 2 * g * (z - self.dz - zl), 0.0))) / g
-        self.fl = dict(s0=s, z=z, vz=vz, L0=L0, td=float(td), zl=zl, apex=apex)
+        t_ext0 = None
+        far = getattr(self, "far", None)
+        if p.tuck_past and far is not None:
+            # Measured: when both wheel centres are r + gap past the far end (horizontal speed is constant).
+            v = max(float(np.dot(meas.vcom[:2], self.fwd)), 0.1)
+            t_pass = max((self.r + p.gap - float(np.dot(meas.centres[i, :2] - far[i], self.fwd))) / v for i in range(2))
+            if t_pass > td - p.t_ext:            # extend after passing: touchdown later, on shorter legs
+                t_ext0 = t_pass
+                td2 = t_pass + p.t_ext
+                zc = z + vz * td2 - 0.5 * g * td2 * td2 - self.dz
+                zl = float(np.clip(zc, p.tuck, zl))
+                td = (vz + np.sqrt(max(vz * vz + 2 * g * (z - self.dz - zl), 0.0))) / g
+                t_ext0 = min(t_ext0, td - 0.02)
+        self.fl = dict(s0=s, z=z, vz=vz, L0=L0, td=float(td), zl=zl, apex=apex,
+                       t_ext0=t_ext0 if t_ext0 is not None else np.nan)
+        self.off = [meas.centres[i, :2] - meas.com[:2] for i in range(2)]
 
     def com(self, s):
         """CoM height above the take-off ground and its vertical speed at time s."""
@@ -306,6 +325,8 @@ class JumpOverPlanner:
         """Leg length in the re-planned flight, tau from the anchor."""
         p, f = self.p, self.fl
         t_ext0 = max(min(p.t_tuck, f["td"]), f["td"] - p.t_ext)
+        if np.isfinite(f.get("t_ext0", np.nan)):
+            t_ext0 = max(min(p.t_tuck, f["td"]), f["t_ext0"])
         if tau < min(p.t_tuck, t_ext0):
             return hermite(f["L0"], 0.0, p.tuck, 0.0, p.t_tuck, tau)[0]
         if tau < t_ext0:
@@ -346,6 +367,8 @@ class JumpOverPlanner:
         for i in range(2):
             lat = meas.centres[i, :2] - meas.com[:2]
             lat = lat - np.dot(lat, fwd) * fwd
+            if self.p.xy_takeoff and self.fl is not None:
+                lat = self.off[i]
             p_sw[:, 3 * i:3 * i + 2] = meas.com[:2] + np.outer(self.dt * np.arange(N1), meas.vcom[:2]) + lat
             p_sw[:, 3 * i + 2] = self.ground + np.array([self.wheel(x) for x in sk]) + self.r
         zg = np.where(sk[:, None] < 0.5 * (self.t_th + t_touch), self.ground, self.ground + self.dz) * np.ones((N1, 2))
@@ -353,7 +376,8 @@ class JumpOverPlanner:
             zg[0] = meas.ground
         return dict(c=np.stack([c, c], axis=1), zg=zg, g_com=np.zeros(N1), com_xy=np.zeros((N1, 2)), com_vxy=None,
                     hold=np.zeros((N1, 2)), p_swing=p_sw, com_z=self.ground + zv[:, 0], com_vz=zv[:, 1], theta=None,
-                    step_mode=0.0)
+                    step_mode=0.0,
+                    weights=dict(self.p.obstacle_weights) if self.length is not None else None)
 
 
 class JumpClimber:
@@ -387,6 +411,9 @@ class JumpClimber:
             if self.planner.ok and self.planner.vx <= self.p.v_pref:
                 break
         self.p = self.planner.p
+        self.planner.fwd = self.fwd
+        if pr["length"] is not None:
+            self.planner.far = [e + pr["length"] * self.fwd for e in edge]
         self.info = (f"{'curb' if pr['length'] is None else 'obstacle %.2f m long' % pr['length']} {pr['top']:.3f} m "
                      f"high: " + self.planner.summary())
         self.phase = "runup" if self.planner.ok else "infeasible"

@@ -22,6 +22,24 @@ from mpx.utils.tita_maneuvers import JumpParams
 from mpx.utils.tita_sim import TitaSim
 
 EDGE = 0.5          # m, x of the face of the rise
+
+
+class WheelRecorder(Recorder):
+    """Recorder of curb_probe.py plus the wheel centres (x, z) and contact flags, for the jump traces."""
+
+    def sample(self):
+        n = len(self.rows)
+        super().sample()
+        if len(self.rows) > n:
+            m = self.s.measure()
+            mod, d = self.s.model, self.s.data
+            spin = [d.qvel[mod.jnt_dofadr[mod.actuator_trnid[a, 0]]] for a in (3, 7)]
+            self.rows[-1] += [m.centres[0, 0], m.centres[0, 2], m.centres[1, 0], m.centres[1, 2], float(m.on[0]), float(m.on[1]),
+                              *spin, *self.s.tau[[3, 7]]]
+
+    def save(self, path):
+        np.savez(path, trace=np.array(self.rows), cols=np.array(
+            "t mode roll pitch tilt wx wy wz cx cy cz vx vy vz ground_l ground_r face_N xl zl xr zr on_l on_r spin_l spin_r tauw_l tauw_r".split()))
 OPT = dict(jump={}, step_w={})
 
 
@@ -34,6 +52,7 @@ def scene(kind, h, length, rng, disturb):
     g.size, g.pos = [L / 2, 4.0, h / 2], [EDGE + L / 2, 0.0, h / 2]
     g2 = spec.geom("step_2")
     g2.pos = [EDGE + L + 5.0, 0.0, 0.01]
+    spec.geom("step_0").pos = [-8.0, 0.0, 0.005]   # the 1 cm platform of scene_steps.xml was under some starts (D-68)
     model = spec.compile()
     model.opt.timestep = be.config.dt_sim
     se.limit_torque(model, "urdf")
@@ -48,12 +67,13 @@ def run(wb, kind, h, length, seed, disturb, traces):
     s = TitaSim(model, be.config, wb)
     s.jump_params = JumpParams(**OPT["jump"])
     s.step_weights = dict(OPT["step_w"])
+    s.free_wheels_air = bool(OPT.get("free_wheels", False))
     mujoco.set_mjcb_passive(se.motor_speed_limit(se.WHEEL_SPEED["urdf"]))
     s.reset("standing", qpos_offset=off)
     if pert is not None:
         s.latency = pert.latency_steps(model.opt.timestep)
         s.push = lambda t: pert.push_wrench(t, s.data.xmat[s.base])
-    rec = Recorder(s, h)
+    rec = WheelRecorder(s, h)
     res, t_req, t_end, clear = "timeout", 1.0, None, np.inf
     expect = h if kind == "curb" else 0.0
     plan = None
@@ -104,6 +124,7 @@ def main():
     p.add_argument("--seeds", type=int, default=4)
     p.add_argument("--seed0", type=int, default=0)
     p.add_argument("--disturb", action="store_true")
+    p.add_argument("--free_wheels", action="store_true", help="no wheel torque while both wheels are in the air (D-68)")
     p.add_argument("--traces", default=None)
     p.add_argument("--jump", nargs="+", default=[], metavar="KEY=VALUE", help="JumpParams, e.g. acc=8")
     p.add_argument("--step_w", nargs="+", default=[], metavar="KEY=VALUE")
@@ -119,10 +140,12 @@ def main():
     be.apply_overrides(be.config, a.set)
     be.config.h_min = 0.14
     wb = be.make_controller(be.config)
-    grid = json.load(open(a.grid)) if a.grid else [dict(name="cli", jump=OPT["jump"], step_w=OPT["step_w"])]
+    grid = json.load(open(a.grid)) if a.grid else [dict(name="cli", jump=OPT["jump"], step_w=OPT["step_w"],
+                                                         free_wheels=a.free_wheels)]
     rows = []
     for g in grid:
         OPT["jump"], OPT["step_w"] = dict(g.get("jump", {})), dict(g.get("step_w", {}))
+        OPT["free_wheels"] = g.get("free_wheels", a.free_wheels)
         print("options", g, flush=True)
         for h in a.heights:
             for seed in range(a.seed0, a.seed0 + a.seeds):

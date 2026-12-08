@@ -25,6 +25,7 @@ class TitaSim:
         self.base_weights, self.base_kp = dict(wb.base_weights), list(wb.base_kp)
         self.step_weights = {}                    # MPC weights replaced during a step sequence (D-61)
         self.curb_params = None                   # tita_maneuvers.CurbParams for F8 / F9 (None = defaults)
+        self.free_wheels_air = False              # zero wheel torque while both wheels are planned in the air (D-68)
         self.jump_params = None                   # tita_maneuvers.JumpParams for F10 (None = defaults, D-67)
 
     # ---- state ---------------------------------------------------------------------------------
@@ -140,6 +141,7 @@ class TitaSim:
                 self.swing = sched["c"][0]
                 if sched["theta"] is not None:
                     cfg.W_wb["w_theta"] = 1e3              # heading held during a step sequence (D-42)
+                cfg.W_wb.update(sched.get("weights") or {})   # weights of the maneuver itself (D-68)
                 cfg.W_wb.update(self.step_weights)
             elif out["phase"] != "W_standup":
                 # Rolled base and knee governor: see D-57.
@@ -153,7 +155,9 @@ class TitaSim:
                     kp[j] *= self.swing_kp if c < 0.5 else 1.0       # leg in the air tracks its plan more stiffly (D-43)
         cfg.wb_kp = kp
         self.state, tau, *_ = wb.whole_body_run(self.state, x0, q, v)
-        tau = np.asarray(tau[0])
+        tau = np.array(tau[0])
+        if self.free_wheels_air and self.swing is not None and max(self.swing) < 0.5:
+            tau[[3, 7]] = 0.0              # both wheels planned in the air: no wheel torque (D-68)
         if np.all(np.isfinite(tau)):
             self.tau = tau
         else:
