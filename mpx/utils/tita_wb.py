@@ -72,13 +72,21 @@ N_REF_BASE = 8
 #   [20:22] hold gate of each wheel (targets: the wheel centre targets above), D-53
 #   [22] hip-roll shift   [23:25] left - right difference of hip pitch and knee: the leg posture of a
 #   rolled base or of wheels at different heights (leg_targets in mpc_wrapper_tita_wb, D-58)
-N_REF = 25
+#   [25] omega0 = sqrt(g / h) of the terminal capture point, h = reference CoM height above the support
+#   point at that stage (D-69; it was the constant sqrt(g / 0.4))
+N_REF = 26
 FORCE_SCALE = 1e-2     # swing equality f_i * FORCE_SCALE = 0: N -> the m/s scale of the rolling rows
+
+
+# OCP parameter: [ground z l, ground z r, yaw disturbance, c_l (N+1), c_r (N+1), zg_l (N+1), zg_r (N+1),
+#                 terminal (TERM_P)]. terminal = [gate, tail acceleration x, y, omega0] of the capture-point
+# stability constraint (D-78); gate 0 = constraint inactive.
+TERM_P = 4
 
 
 def schedule_at(parameter, t):
     """(c (2,), zg (2,), dist (1,)) of stage t from the OCP parameter (D-40)."""
-    n = (parameter.shape[0] - 3) // 4
+    n = (parameter.shape[0] - 3 - TERM_P) // 4
     if n == 0:
         return jnp.ones(2), parameter[0:2], parameter[2:3]
     c = jnp.stack([parameter[3 + t], parameter[3 + n + t]])
@@ -187,8 +195,9 @@ def equality(model, dt, T_height, x, u, t, parameter):
     return jnp.concatenate([jnp.where(c[0] > 0.5, roll_l, sw_l), jnp.where(c[1] > 0.5, roll_r, sw_r)])
 
 
-def inequality(model, mu, fz_min, fz_max, tau_max, q_lo, q_hi, x, u, t, parameter):
-    """g(x, u) <= 0, 40 rows. Friction pyramid in each wheel's rolling / axle directions."""
+def inequality(model, mu, fz_min, fz_max, tau_max, q_lo, q_hi, x, u, t, parameter, term=None):
+    """g(x, u) <= 0, 40 rows (44 with the terminal stability constraint). Friction pyramid in each
+    wheel's rolling / axle directions. term = (N, eps) adds the capture-point stability constraint."""
     d = model._data(x[:NQ], x[NQ:])
     _, axles = model.contact_points(d)
     c, _, _ = schedule_at(parameter, t)
@@ -212,10 +221,34 @@ def inequality(model, mu, fz_min, fz_max, tau_max, q_lo, q_hi, x, u, t, paramete
     qj = x[7:7 + NJ][jnp.array(LEG_JOINTS)]
     lim = jnp.concatenate([qj - q_hi, q_lo - qj])
     rows.append(jnp.where(t == 0, -jnp.ones_like(lim), lim))  # x_0 is fixed: no constraint on it
+    if term is not None:
+        rows.append(terminal_stability_rows(model, term[0], term[1], x, t, parameter, d))
     return jnp.concatenate(rows)
 
 
+def terminal_stability_rows(model, N, eps, x, t, parameter, d):
+    """Capture-point stability constraint of the whole-body MPC (D-78), 4 rows, the analogue of the
+    reduced MPC's D-13. With e = p_com - c (CoM relative to the support point c, the midpoint of the
+    wheels' contact points) the linear inverted pendulum obeys e'' = omega0^2 e - c''. If the support point
+    keeps a constant acceleration a after the horizon (anticipative tail: the reference's last
+    acceleration), the only bounded solution satisfies e + e'/omega0 = a / omega0^2, the stability
+    condition of [scianca2020mpc]. Imposed as |e + e'/omega0 - a/omega0^2|_inf <= eps on the state of the
+    last stage, x_{N-1}: a state-only row, which the last input cannot satisfy by itself (D-13).
+    Active only when the gate is 1 (rolling: both wheels on the ground at every stage, no maneuver)."""
+    pterm = parameter[-TERM_P:]
+    gate, a_tail, w0 = pterm[0], pterm[1:3], pterm[3]
+    pcom, vcom, _ = model.com(x)
+    pts, _ = model.contact_points(d)
+    vw = model.wheel_centre_velocity(d, x[NQ:])
+    c_sup = 0.5 * (pts[0] + pts[1])
+    vc_sup = 0.5 * (vw[0] + vw[1])
+    h = (pcom[:2] - c_sup[:2]) + (vcom[:2] - vc_sup[:2]) / w0 - a_tail / w0 ** 2
+    rows = jnp.concatenate([h - eps, -h - eps])
+    return jnp.where((t == N - 1) & (gate > 0.5), rows, -jnp.ones(4))
+
+
 N_EQ, N_INEQ = 6, 40
+N_INEQ_TERM = 4
 
 
 def _yaw(quat):
@@ -223,13 +256,16 @@ def _yaw(quat):
     return jnp.arctan2(2.0 * (w * z + x * y), 1.0 - 2.0 * (y * y + z * z))
 
 
-def residual(model, N, q_nom, omega0, W, reference, x, u, t):
+def residual(model, N, q_nom, omega0, W, reference, x, u, t, lqr=None):
     """Weighted residual r, cost 0.5 r'r. W: vector of sqrt-weights in WB_WEIGHT_KEYS order.
     reference[t] = [com_z_ref, vcom_ref (3), theta_ref, omega_ref, base z-axis x, y (0, 0 = level; D-57)]
     + the stepping block of N_REF (D-40); a reference of only 8 columns means both wheels in contact."""
     ref = reference[t]
     if ref.shape[0] < N_REF:
         ref = jnp.concatenate([ref, jnp.zeros(N_REF - ref.shape[0]).at[0:2].set(1.0)])
+    # Pendulum frequency of the terminal capture point: from the reference (column 25, D-69); a
+    # non-positive entry falls back to the constant omega0 argument (the former sqrt(g / 0.4)).
+    w0 = jnp.where(ref[25] > 0.0, ref[25], omega0)
     c = ref[8:10]
     both = c[0] * c[1]                       # double support
     g_com = ref[10]
@@ -292,20 +328,28 @@ def residual(model, N, q_nom, omega0, W, reference, x, u, t):
     # fore-aft the wheels roll, so the condition stays relative to them (else they lurch at lift-off, D-59).
     side = R[:2, 1] / jnp.sqrt(jnp.dot(R[:2, 1], R[:2, 1]) + 1e-12)
     anchor = c_sup[:2] + g_com * side * jnp.dot(side, ref[11:13] - c_sup[:2])
-    dcm = (pcom[:2] - anchor) + (vcom[:2] - vc_sup[:2]) / omega0
+    dcm = (pcom[:2] - anchor) + (vcom[:2] - vc_sup[:2]) / w0      # w0: see D-69
     r_stage = jnp.concatenate([r_state, r_u, r_step, jnp.zeros(2)])
     any_c = jnp.minimum(c[0] + c[1], 1.0)     # flight (D-59): no support point, no terminal condition
     r_term = jnp.concatenate([r_state, jnp.zeros(NU + 1), r_step, any_c * sw[14] * dcm])
+    if lqr is not None:
+        # LQR terminal cost while rolling (D-79): 1/2 e' P e, e = error coordinates relative to the steady state
+        # of the terminal reference (tita_wb_lqr), P = L' L from the DARE of the linearised model with this
+        # cost's own weights. Maneuvers (contact schedule, CoM target, step mode) keep the terminal above.
+        import mpx.utils.tita_wb_lqr as wb_lqr
+        e = wb_lqr.coords(x, wb_lqr.terminal_steady_state(lqr, x, ref))
+        r_lqr = jnp.zeros_like(r_term).at[:wb_lqr.NE].set(lqr["L"] @ e)
+        r_term = jnp.where(nominal > 0.5, r_lqr, r_term)
     return jnp.where(t == N, r_term, r_stage)
 
 
-def cost(model, N, q_nom, omega0, W, reference, x, u, t):
-    r = residual(model, N, q_nom, omega0, W, reference, x, u, t)
+def cost(model, N, q_nom, omega0, W, reference, x, u, t, lqr=None):
+    r = residual(model, N, q_nom, omega0, W, reference, x, u, t, lqr)
     return 0.5 * jnp.dot(r, r)
 
 
-def hessian_gn(model, N, q_nom, omega0, W, reference, x, u, t):
-    res = lambda x_, u_: residual(model, N, q_nom, omega0, W, reference, x_, u_, t)
+def hessian_gn(model, N, q_nom, omega0, W, reference, x, u, t, lqr=None):
+    res = lambda x_, u_: residual(model, N, q_nom, omega0, W, reference, x_, u_, t, lqr)
     Jx = jax.jacfwd(res, 0)(x, u)
     Ju = jax.jacfwd(res, 1)(x, u)
     return Jx.T @ Jx, Ju.T @ Ju, Jx.T @ Ju

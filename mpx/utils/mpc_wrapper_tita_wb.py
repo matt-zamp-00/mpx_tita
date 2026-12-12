@@ -85,8 +85,21 @@ class WholeBodyMPCWrapper:
 
         q_nom = jnp.asarray(cfg.q0, dtype=jnp.float64)
         omega0 = float(np.sqrt(cfg.grav / 0.4))
-        cost = partial(wb.cost, self.model, N, q_nom, omega0)
-        hess = partial(wb.hessian_gn, self.model, N, q_nom, omega0)
+        # Terminal cost (D-79): "heuristic" = stage state terms + capture point (D-33); "lqr" = 1/2 e' P e while
+        # rolling, P of the DARE of the linearised whole-body model with the stage cost's weights.
+        self.lqr = None
+        if getattr(cfg, "wb_terminal_cost", "heuristic") == "lqr":
+            import mpx.utils.tita_wb_lqr as wb_lqr
+            W0 = jnp.sqrt(jnp.array([float(cfg.W_wb[k]) for k in wb.WB_WEIGHT_KEYS], dtype=jnp.float64))
+            self.lqr = wb_lqr.build_terminal(self.model, q_nom, W0, N, dt, float(cfg.wb_contact_T), LEG_H, LEG_KNEE,
+                                             h_lin=float(getattr(cfg, "wb_terminal_lqr_h", 0.40)),
+                                             speed_lin=float(getattr(cfg, "wb_terminal_lqr_speed", 1.0)),
+                                             scale=float(getattr(cfg, "wb_terminal_lqr_scale", 1.0)))
+            info = self.lqr.pop("info")
+            print(f"LQR terminal cost (D-79): open-loop rho {info['rho_open']:.3f}, LQR rho {info['rho']:.3f}, "
+                  f"eig P [{info['eigP'][0]:.2e}, {info['eigP'][1]:.2e}]")
+        cost = partial(wb.cost, self.model, N, q_nom, omega0, lqr=self.lqr)
+        hess = partial(wb.hessian_gn, self.model, N, q_nom, omega0, lqr=self.lqr)
         dyn = partial(wb.dynamics, self.model, dt)
         self._equality = partial(wb.equality, self.model, dt, float(cfg.wb_contact_T))
         jr = model.jnt_range[1:][np.array(wb.LEG_JOINTS)]          # joint 0 is the free joint
@@ -95,10 +108,14 @@ class WholeBodyMPCWrapper:
         # interior-point iterate stays stuck on a bound it starts on (D-59).
         lo = jr[:, 0] + margin
         lo[[2, 5]] -= float(getattr(cfg, "wb_knee_fold_slack", 0.2))
+        # Capture-point stability constraint at the end of the horizon (D-78): None = terminal cost only.
+        eps = getattr(cfg, "wb_terminal_constraint_eps", None)
+        self.term = None if eps is None else (N, float(eps))
+        self.n_ineq = wb.N_INEQ + (0 if self.term is None else wb.N_INEQ_TERM)
         self._inequality = partial(
             wb.inequality, self.model, float(cfg.mu_mpc), float(cfg.fz_min_mpc), float(cfg.fz_max_mpc),
             jnp.asarray(cfg.wb_tau_max, dtype=jnp.float64),
-            jnp.asarray(lo), jnp.asarray(jr[:, 1] - margin))
+            jnp.asarray(lo), jnp.asarray(jr[:, 1] - margin), term=self.term)
         ip = partial(ip_solver.ip_mpc_merit, cost, dyn, hess, False,
                      equality=self._equality, inequality=self._inequality,
                      multiplier_regularization=getattr(cfg, "ip_multiplier_regularization", 1e-8),
@@ -111,7 +128,7 @@ class WholeBodyMPCWrapper:
                 raise ValueError('wb_solver="fast" implements ip_line_search="rti" only')
             step = partial(fast.ip_rti_step,
                            partial(fast.stage_dynamics, self.model, dt, float(cfg.wb_contact_T)),
-                           partial(wb.residual, self.model, N, q_nom, omega0), self._inequality,
+                           partial(wb.residual, self.model, N, q_nom, omega0, lqr=self.lqr), self._inequality,
                            multiplier_regularization=getattr(cfg, "ip_multiplier_regularization", 1e-8))
             ip = lambda ref, par, W, x0, X, U, V, Veq_in, Vineq_in, slack_in, regularization: step(
                 ref, par, W, x0, X, U, V, Veq_in, Vineq_in, slack_in, regularization)
@@ -137,6 +154,7 @@ class WholeBodyMPCWrapper:
         self._process_state_jit = jax.jit(partial(_Reduced._process_state_impl, None))
         self._cold_memory = jax.jit(self._cold_memory_impl)
         self._torque_jit = jax.jit(self._torque_impl)
+        self._setpoint_jit = jax.jit(self._setpoint_impl)
         self._observer_jit = jax.jit(self._observer_impl)
 
         fz0 = self.model.mass * cfg.grav / 2.0
@@ -186,7 +204,7 @@ class WholeBodyMPCWrapper:
             sol=Sol(a=jnp.zeros((n,)), tau=jnp.zeros((n, wb.NJ)), grf=U[:, 0, wb.NJ:]),
             ref_rate=jnp.zeros((n, 4)), X=X, U=U,
             V=jnp.zeros_like(X), Veq=jnp.zeros((n, N, wb.N_EQ)),
-            Vineq=jnp.ones((n, N, wb.N_INEQ)), slack=jnp.ones((n, N, wb.N_INEQ)),
+            Vineq=jnp.ones((n, N, self.n_ineq)), slack=jnp.ones((n, N, self.n_ineq)),
             reg=jnp.full((n,), 1e-6), X_plan=X, U_plan=U, t_plan=jnp.zeros((n,)),
             n_solves=jnp.zeros((n,), dtype=jnp.int32), dist=jnp.zeros((n, 1)))
 
@@ -229,13 +247,40 @@ class WholeBodyMPCWrapper:
         a, b = jnp.sin(p) * jnp.cos(r), -jnp.sin(r)
         tilt = jnp.stack([jnp.cos(th) * a - jnp.sin(th) * b, jnp.sin(th) * a + jnp.cos(th) * b], axis=-1)
         pick = lambda gate, value, default: jnp.where(gate > 0.5, value, default)
+        com_z = pick(sched["g_z"], sched["com_z"], x_ref[..., 2])
         ref = jnp.concatenate([
-            pick(sched["g_z"], sched["com_z"], x_ref[..., 2])[..., None],
+            com_z[..., None],
             pick(sched["g_v"], sched["com_v"], x_ref[..., 3:5]),
             pick(sched["g_vz"], sched["com_vz"], x_ref[..., 5])[..., None],
             pick(sched["g_theta"], sched["theta"], x_ref[..., 10])[..., None], x_ref[..., 12:13], tilt,
-            sched["ref"], self.leg_targets(cmd, base_rp, sched["zg"])], axis=-1)
+            sched["ref"], self.leg_targets(cmd, base_rp, sched["zg"]),
+            self.omega0_reference(com_z, sched)[..., None]], axis=-1)
         return ref, rates
+
+    def omega0_reference(self, com_z, sched):
+        """(n, N+1): pendulum frequency sqrt(g / h) of the terminal capture point, h = reference CoM height
+        above the support point of each stage (mean ground height of the wheels in contact). See D-69.
+        config.wb_omega0 = "fixed" returns 0, which the cost replaces by the former constant sqrt(g / 0.4)."""
+        cfg = self.config
+        if getattr(cfg, "wb_omega0", "reference") == "fixed":
+            return jnp.zeros_like(com_z)
+        c, zg = sched["ref"][..., 0:2], sched["zg"]
+        n_c = c.sum(-1)
+        z_sup = jnp.where(n_c > 0.5, (c * zg).sum(-1) / jnp.maximum(n_c, 1.0), zg.mean(-1))
+        # Clip: below 0.15 m the legs are folded (no pendulum); in flight the terminal term is off anyway.
+        h = jnp.clip(com_z - z_sup, 0.15, 0.6)
+        return jnp.sqrt(cfg.grav / h)
+
+    def terminal_parameter(self, reference, sched):
+        """(n, TERM_P) = [gate, tail acceleration (2), omega0] of the stability constraint (D-78). The tail
+        acceleration is the reference CoM velocity's change over the last stage (tangential and
+        centripetal parts together); omega0 the reference value of the last constrained stage (D-69)."""
+        N, dt = self.N, self.config.dt_mpc
+        gate = sched["term_gate"] * (0.0 if self.term is None else 1.0)
+        a_tail = (reference[:, N, 1:3] - reference[:, N - 1, 1:3]) / dt
+        w0 = reference[:, N - 1, 25]
+        w0 = jnp.where(w0 > 0.0, w0, jnp.sqrt(self.config.grav / 0.4))
+        return jnp.concatenate([gate[:, None], a_tail, w0[:, None]], axis=-1)
 
     def schedule_arrays(self, ground, schedule=None):
         """Contact schedule (D-40) as arrays of fixed size, so that rolling and stepping use the same
@@ -263,6 +308,9 @@ class WholeBodyMPCWrapper:
                        com_vz=one("com_vz") if has("com_vz") else np.zeros((1, N1)), g_vz=float(has("com_vz")),
                        g_z=float(has("com_z")), g_v=float(has("com_vxy")), g_theta=float(has("theta")),
                        freeze=float(stepping and bool(getattr(self.config, "wb_step_freeze_dist", True))))
+        # Terminal stability constraint (D-78) only while rolling: no schedule means both wheels on the
+        # ground at every stage, the cart-pendulum the condition is derived for.
+        out["term_gate"] = np.full((n,), 1.0 if schedule is None else 0.0)
         out.update(zg=zg, ref=np.concatenate([c, extra], axis=-1),
                    param=np.concatenate([c[..., 0], c[..., 1], zg[..., 0], zg[..., 1]], axis=-1))
         return {k: jnp.asarray(v, dtype=jnp.float64) for k, v in out.items()}
@@ -298,7 +346,8 @@ class WholeBodyMPCWrapper:
             # of the turn before the step, it spun the robot after it (D-59; replaces the hold of D-42).
             dist = jnp.where(sched["freeze"] > 0.5, 0.0,
                              self._observer_impl(state.dist, state.X_plan, state.t_plan, x_full, gains))
-        parameter = jnp.concatenate([ground, dist, sched["param"]], axis=-1)
+        parameter = jnp.concatenate([ground, dist, sched["param"], self.terminal_parameter(reference, sched)],
+                                    axis=-1)
         if cold:
             X, U = jnp.broadcast_to(x_full[:, None, :], state.X.shape), state.U
             mem = self._cold_memory(X, U, parameter)
@@ -308,9 +357,18 @@ class WholeBodyMPCWrapper:
         solve = self._solve_cold if cold else self._solve
         X, U, V, Veq, Vineq, slack, reg = solve(reference, parameter, W, x_full, *memory)
         sh = self.shift_warm_start
+        Vineq_s, slack_s = sh(Vineq), sh(slack)
+        if self.term is not None:
+            # The terminal rows are constant (-1, inactive) before the last stage. The fractional shift
+            # would move the last stage's slack and multiplier into stage N-2, where the slack cannot
+            # satisfy g + s = 0 and the multiplier grows without bound: reset them to an inactive row's
+            # values (s = 1, multiplier ~ 0), as for the reduced MPC (D-13, D-78).
+            k = wb.N_INEQ_TERM
+            slack_s = slack_s.at[:, :-1, -k:].set(1.0)
+            Vineq_s = Vineq_s.at[:, :-1, -k:].set(1e-8)
         new = WBState(sol=Sol(a=U[:, 0, 0], tau=U[:, 0, :wb.NJ], grf=U[:, 0, wb.NJ:]),
                       ref_rate=self._interp(rates, [self.shift])[:, 0],
-                      X=sh(X), U=sh(U), V=sh(V), Veq=sh(Veq), Vineq=sh(Vineq), slack=sh(slack), reg=reg,
+                      X=sh(X), U=sh(U), V=sh(V), Veq=sh(Veq), Vineq=Vineq_s, slack=slack_s, reg=reg,
                       X_plan=X, U_plan=U, t_plan=jnp.zeros_like(state.t_plan),
                       n_solves=state.n_solves + 1, dist=dist)
         return new, reference, jnp.all(jnp.isfinite(U)) & jnp.all(jnp.isfinite(X))
@@ -339,25 +397,41 @@ class WholeBodyMPCWrapper:
         d = dist + gains[0] * err / t
         return jnp.clip(d, -gains[1], gains[1])
 
-    def _torque_impl(self, X_plan, U_plan, t_plan, qpos, qvel, kp, kd):
+    def _setpoint_impl(self, X_plan, U_plan, t_plan):
+        """Planned joint torque, position and velocity at time t_plan of the plan (linear interpolation)."""
         N, dt = self.N, self.config.dt_mpc
         s = jnp.clip(t_plan / dt, 0.0, N - 1e-9)
         i0 = jnp.floor(s).astype(jnp.int32)
         w = (s - i0)[:, None]
         b = jnp.arange(X_plan.shape[0])
         x_des = X_plan[b, i0] * (1.0 - w) + X_plan[b, i0 + 1] * w
-        u_ff = U_plan[b, i0, :wb.NJ]
-        q_des, dq_des = x_des[:, 7:wb.NQ], x_des[:, wb.NQ + 6:]
+        return U_plan[b, i0, :wb.NJ], x_des[:, 7:wb.NQ], x_des[:, wb.NQ + 6:]
+
+    def _torque_impl(self, X_plan, U_plan, t_plan, qpos, qvel, kp, kd):
+        u_ff, q_des, dq_des = self._setpoint_impl(X_plan, U_plan, t_plan)
         tau = u_ff + kp * (q_des - qpos[:, 7:]) + kd * (dq_des - qvel[:, 6:])
         lim = jnp.asarray(self.config.wb_tau_max, dtype=jnp.float64)
         return jnp.clip(tau, -lim, lim)
+
+    def _lookahead(self):
+        """Time by which the torque layer reads the plan ahead: the known actuation latency (D-87)."""
+        return 1e-3 * float(getattr(self.config, "torque_lookahead_ms", 0.0))
 
     def whole_body_run(self, state: WBState, x0, qpos, qvel, *args, **kwargs):
         """Joint torques at the WBC rate: planned torque + joint PD to the plan (D-34)."""
         # Gains read from the config at every call (runtime inputs: no recompilation in a search).
         kp = jnp.asarray(self.config.wb_kp, dtype=jnp.float64)
         kd = jnp.asarray(self.config.wb_kd, dtype=jnp.float64)
-        tau = self._torque_jit(state.X_plan, state.U_plan, state.t_plan, jnp.asarray(qpos),
+        # The plan is read at the time the torque will act, not when it is computed (D-87; 0 = as before).
+        tau = self._torque_jit(state.X_plan, state.U_plan, state.t_plan + self._lookahead(), jnp.asarray(qpos),
                                jnp.asarray(qvel), kp, kd)
         new_state = state.replace(t_plan=state.t_plan + self.config.dt_wbc)
         return new_state, tau, None, None, None, None
+
+    def whole_body_setpoints(self, state: WBState):
+        """Drive-level PD (MIT mode of the DDT drivers, D-87): instead of a torque, the command sent to the motors
+        is (feed-forward torque, joint position, joint velocity); the drivers close the PD with config.wb_kp/wb_kd
+        on their own encoders. Returns (new state, u_ff, q_des, dq_des) as numpy arrays of the 8 joints."""
+        u_ff, q_des, dq_des = self._setpoint_jit(state.X_plan, state.U_plan, state.t_plan + self._lookahead())
+        new_state = state.replace(t_plan=state.t_plan + self.config.dt_wbc)
+        return new_state, np.asarray(u_ff[0]), np.asarray(q_des[0]), np.asarray(dq_des[0])

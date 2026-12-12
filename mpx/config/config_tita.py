@@ -107,8 +107,49 @@ wb_dist_inertia = 0.9       # kg m^2, yaw inertia of the robot (config.inertia z
 wb_dist_max = 10.0          # N m, |d| bound
 
 wb_step_freeze_dist = True  # hold the yaw-disturbance estimate during a step (D-42)
+# Terminal capture point: "reference" = omega0 = sqrt(g / h) with h the reference CoM height above the
+# support point of each stage (D-69); "fixed" = the former constant sqrt(g / 0.4), for comparisons.
+wb_omega0 = "reference"
+# Capture-point stability constraint of the whole-body MPC (D-78): |DCM - a_tail/omega0^2|_inf <= eps on the
+# last stage's state while rolling (Scianca et al.; the reduced MPC's D-13). None = terminal cost only.
+# On by default since D-78 (benchmark v2: not worse in survival, comparable tracking).
+wb_terminal_constraint_eps = 0.005
+# Terminal cost of the whole-body MPC (D-79): "heuristic" = stage state terms + capture point (D-33);
+# "lqr" = quasi-infinite-horizon cost 1/2 e' P e while rolling, P of the DARE of the model linearised at the steady
+# state of height wb_terminal_lqr_h, with the stage cost's own weights, times wb_terminal_lqr_scale (tita_wb_lqr).
+wb_terminal_cost = "heuristic"
+wb_terminal_lqr_h = 0.40
+wb_terminal_lqr_speed = 1.0   # m/s; standing (0) has no isolated steady state, the DARE does not converge (D-79)
+wb_terminal_lqr_scale = 1.0
 
-PRESETS["wb"] = ["mpc_model=wb", "mpc_solver=ip", "height_reference=command"]
+# Sensing of the simulated controller (mpx/utils/tita_sim.py, mpx/utils/tita_estimator.py). D-70 ... D-75.
+#   "estimated": only the real robot's sensors (8 joints q/dq/effort; IMU orientation/gyro/accelerometer),
+#                with noise, bias and delay, through the state estimator; MPC solve and actuation delays
+#   "true":      the simulator's exact state (privileged), as in D-01 ... D-69, for comparisons
+sensing = "estimated"
+sensor_params = {}          # overrides of tita_estimator.SensorParams (noise, bias, delay), e.g. {"acc_bias": 0.2}
+estimator_params = {}       # overrides of tita_estimator.EstimatorParams (filter noise, contact thresholds)
+mpc_delay_ms = (4.0, 8.0)   # time from the measurement to the new plan taking effect: uniform per solve (D-74)
+# Extra physics steps (2 ms each) from a torque command to the motors, on top of the 2 ms sensor delay of
+# SensorParams.delay_steps and the zero-order hold of the 500 Hz loop (D-74). 0: one read-compute-write cycle
+# of ros2_control. 1 (4 ms in total) destabilises the DDT stand-up PD (hip roll Kp 600) when it runs in the
+# ROS loop (pvt_ctrl false), not the MPC: measure the latency on the robot (D-76).
+act_delay_steps = 0
+# Latency handling of the torque layer (D-87). Both off = the behaviour of D-77.
+#   drive_pd:            the joint PD runs in the motor drivers (MIT mode of the DDT SDK, set_target_joint_mit with
+#                        pvt_ctrl true): the controller sends (feed-forward torque, q_des, dq_des) and the gains; the
+#                        drivers apply the PD on their own encoders at every physics step, so the actuation latency
+#                        delays the setpoints but not the joint feedback.
+#   torque_lookahead_ms: the torque layer reads the plan this much ahead (the known actuation latency), so the
+#                        command describes the time at which it acts. Negative: that fraction of the simulated
+#                        actuation latency (-1 = all of it), i.e. a latency measured on the robot.
+drive_pd = False
+torque_lookahead_ms = 0.0
+drive_pd_delay_steps = 0     # diagnostic only (D-89): physics steps of delay of the joint state the drivers' PD sees
+
+PRESETS["wb"] = ["mpc_model=wb", "mpc_solver=ip", "height_reference=command",
+                 # torque layer (planned torque + joint PD to the plan) at every physics step, 500 Hz (D-77)
+                 "whole_body_frequency=500", "dt_wbc=0.002", "wbc_period_steps=1"]
 # wb + the tuned weights of the grid (D-38): best tracking (held-out J_track 0.68 vs 0.93 for wb), but
 # v2 177/190 vs 182 for wb (2 fixed / 7 broken, p = 0.18), so wb stays the default. See D-39.
 # The last two entries are the faster yaw-rate shaping S2: held-out J2_cmd 0.391 -> 0.234. See D-45, D-49, D-50.

@@ -26,7 +26,7 @@ def run(wb, h, seed, disturb, only=None):
     pert = P.sample(rng, 14.0) if disturb else P.Perturbation(**dict(push_time_s=float(rng.uniform(5.0, 10.0)),
                                                                      push_dir_rad=float(rng.uniform(-np.pi, np.pi)), **(only or {})))
     model = pert.apply_model(model)
-    s = TitaSim(model, be.config, wb)
+    s = TitaSim(model, be.config, wb, seed=seed)       # seed: sensor noise / solve delays (D-70)
     mujoco.set_mjcb_passive(se.motor_speed_limit(se.WHEEL_SPEED["urdf"]))
     s.reset("standing", qpos_offset=off)
     s.latency = pert.latency_steps(model.opt.timestep)
@@ -51,7 +51,7 @@ def run(wb, h, seed, disturb, only=None):
         if mode == "walk" and half:
             t_top = t_top or s.data.time
             if s.data.time > t_top + 3.0:
-                res = "success" if np.all(s.measure().ground > 0.5 * h) else "rolled off"
+                res = "success" if np.all(s.true_measure().ground > 0.5 * h) else "rolled off"   # truth, not the estimate
                 break
     return dict(h=h, seed=seed, disturb=disturb, result=res, half=half, tilt=tilt, push_n=pert.push_force_n if disturb else 0.0)
 

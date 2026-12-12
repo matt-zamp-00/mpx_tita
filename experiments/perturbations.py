@@ -136,6 +136,12 @@ _COMMON_RANGES = {
 RANGES = {
     "main": {"payload_kg": (0.0, 2.0), **_COMMON_RANGES},
     "wide": {"payload_kg": (0.0, 5.0), **_COMMON_RANGES},
+    # "stress" (D-81): beyond the operating envelope on purpose, so that controllers fail and can be told apart
+    # (v2 "main" is at its ceiling, 97-100 % for every whole-body variant). Every factor uniform from nominal to the
+    # extreme level of the one-factor sweep (SWEEP above), all at once. Fixed a priori, before any result on it.
+    "stress": {"payload_kg": (0.0, 7.5), "strength_scale": (0.7, 1.0), "friction_scale": (0.3, 1.0),
+               "joint_damping": (0.0, 2.0), "latency_ms": (0.0, 20.0), "push_force_n": (0.0, 150.0),
+               "init_dx": (-0.3, 0.3), "init_dy": (-0.3, 0.3), "init_yaw": (-0.3, 0.3)},
 }
 RANDOM_RANGES = RANGES["main"]
 

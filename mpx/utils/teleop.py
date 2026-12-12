@@ -43,9 +43,26 @@ DDT = dict(
 WHEELS = np.array([3, 7])
 
 
+# The drive command (u_ff, q_des, dq_des, kp, kd) equivalent to the last joint PD torque computed here: with the PD in
+# the motor drivers (MIT mode, config.drive_pd) the simulation applies this instead of the torque (D-87, D-88).
+LAST_PD = None
+
+
+def _record_pd(q, q_des, kp, kd, ff):
+    global LAST_PD
+    n = len(q)
+    kp_d = np.array(kp, dtype=float).copy()
+    kp_d[WHEELS] = 0.0
+    ff_d = np.zeros(n) if ff is None else np.array(ff, dtype=float).copy()
+    ff_d[WHEELS] = 0.0
+    LAST_PD = (ff_d, np.array(q_des if q_des is not None else q, dtype=float).copy(), np.zeros(n), kp_d,
+               np.array(kd, dtype=float).copy())
+
+
 def joint_pd(q, dq, q_des, kp, kd, ff=None):
     """tau = kp (q_des - q) - kd dq + ff; the wheels get damping only (kp = 0, no feedforward),
     as in the DDT transform states."""
+    _record_pd(q, q_des, kp, kd, ff)
     tau = kp * (q_des - q) - kd * dq
     if ff is not None:
         tau = tau + ff
@@ -296,6 +313,7 @@ class Teleop:
         m = self.mode
         if m == "idle":
             # DDT passive state: no position control, joint damping only.
+            _record_pd(q, None, np.zeros(len(q)), np.ones(len(q)), None)     # pure damping
             return "pd", -1.0 * dq
 
         if m == "transform_up":

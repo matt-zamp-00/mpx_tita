@@ -43,6 +43,7 @@ import mpx.config.config_tita as config
 import mpx.utils.mpc_wrapper_dfcip as mpc_wrapper_dfcip
 import mpx.utils.mpc_wrapper_tita_wb as mpc_wrapper_tita_wb
 import mpx.utils.sim as sim_utils
+import mpx.utils.tita_estimator as tita_estimator
 from mpx.examples.mjx_tita import _gather_raw_state, _mpc_due, _reset_to_initial_state
 
 jax.config.update("jax_enable_x64", True)
@@ -185,7 +186,7 @@ def rmse(x):
     return float(np.sqrt(np.mean(x ** 2))) if x.size else float("nan")
 
 
-STATE_SOURCES = ("true", "nominal")
+STATE_SOURCES = ("true", "nominal", "estimated")
 
 
 def nominal_estimate(nominal_model, nominal_data, data):  # See D-07 in docs/DECISIONS.md
@@ -222,13 +223,17 @@ def curb_metrics(model, wheel_ids, wheels):
                 wheels_x_max=float(x.min(axis=1).max()), wheels_x_min=float(x.max(axis=1).min()))
 
 
-def run_episode(mpc, model, scenario, pert=None, state="true"):
+def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
     """One episode; returns (metrics dict, trajectory dict). pert: perturbations.Perturbation of
     the simulated robot (None = nominal); the controller always keeps its nominal model.
     state: where the controller's state (CoM, CoM velocity, wheel poses) comes from:
       "true"    the simulator (data.subtree_com etc.): privileged, used in Phases 1-2;
       "nominal" the measured qpos/qvel through the nominal model (nominal_estimate), as on the
-                real robot. Identical to "true" when the plant is not perturbed in mass."""
+                real robot. Identical to "true" when the plant is not perturbed in mass.
+      "estimated" only the real robot's sensors (noisy, delayed joints and IMU) through the state
+                estimator of mpx/utils/tita_estimator.py, plus the MPC solve delay and the actuation
+                delay of config (D-70 ... D-74). Metrics are always computed from the true state.
+    seed: sensor noise, biases and solve delays of an "estimated" episode."""
     if state not in STATE_SOURCES:
         raise ValueError(f"state must be one of {STATE_SOURCES}")
     nominal_model = model
@@ -236,6 +241,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
         model = pert.apply_model(model)
     nominal_data = mujoco.MjData(nominal_model) if state == "nominal" else None
     data = mujoco.MjData(model)
+    estimated = state == "estimated"
     base_body_id = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, config.base_body_name)
     contact_ids = sim_utils.geom_ids(model, config.contact_frame)
     act_dof = model.jnt_dofadr[model.actuator_trnid[:, 0]]
@@ -250,11 +256,33 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
         pert.apply_initial_state(model, data)
     latency = pert.latency_steps(dt) if pert is not None else 0
     pending = collections.deque()  # (physics step at which to apply, torques)
+    # Drive-level PD (MIT mode), see D-87: only for the whole-body MPC's torque layer.
+    drive_pd = bool(getattr(config, "drive_pd", False)) and hasattr(mpc, "whole_body_setpoints")
+    drv = None
+    tau_lim = np.asarray(getattr(config, "wb_tau_max", np.inf), float)
     mpc_state = mpc.reset()
-    theta_prev = 0.0
+    theta_prev = theta_true = 0.0
+    plan_pending = None            # (step it takes effect, step solved, MPC state): solve delay, D-74
+    if estimated:                  # See D-70 ... D-74 in docs/DECISIONS.md
+        est_model = mujoco.MjModel.from_xml_path(config.model_path)
+        est_model.opt.timestep = dt
+        est_base = mujoco.mj_name2id(est_model, mujoco.mjtObj.mjOBJ_BODY, config.base_body_name)
+        est_contacts = sim_utils.geom_ids(est_model, config.contact_frame)
+        sensors = tita_estimator.Sensors(model, tita_estimator.SensorParams(**config.sensor_params), seed=seed)
+        sensors.reset(data)
+        est = tita_estimator.StateEstimator(est_model, config, tita_estimator.EstimatorParams(**config.estimator_params))
+        est.reset(sensors.read(data))
+        latency += int(config.act_delay_steps)
+        rng = np.random.default_rng(seed)
+        mpc_period = round(sim_frequency / config.mpc_frequency)
     tau = jnp.zeros((1, model.nu))
     x0 = None
     tita_state = None
+    # torque_lookahead_ms < 0: read the plan ahead by the fraction -torque_lookahead_ms of this episode's actuation
+    # latency (-1 = all of it), i.e. a latency known from a measurement on the robot (D-87). Restored at the end.
+    lookahead_cfg = getattr(config, "torque_lookahead_ms", 0.0)
+    if lookahead_cfg < 0:
+        config.torque_lookahead_ms = -lookahead_cfg * 1e3 * latency * dt
 
     log = {k: [] for k in ("t", "cmd", "v", "w", "com_h", "tilt", "tau", "power", "prof", "wheels")}
     # Shaped command profile of the MPC reference generator ([v, acc_v, omega, acc_omega],
@@ -272,43 +300,71 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
         mpc_due = _mpc_due(k, sim_frequency, config.mpc_frequency)
         wbc_due = k % wbc_period == 0
 
+        if estimated:
+            est.update(sensors.read(data))
+            if plan_pending is not None and k >= plan_pending[0]:
+                mpc_state = plan_pending[2].replace(t_plan=plan_pending[2].t_plan + (k - plan_pending[1]) * dt)
+                plan_pending = None
         if mpc_due or wbc_due:
-            if state == "nominal":
+            if estimated:
+                raw = _gather_raw_state(est_model, est.d, est_base, est_contacts)
+                _, x0_true, theta_true = mpc.process_state(*_gather_raw_state(model, data, base_body_id, contact_ids), theta_true)
+            elif state == "nominal":
                 raw = _gather_raw_state(nominal_model, nominal_estimate(nominal_model, nominal_data, data),
                                         base_body_id, contact_ids)
             else:
                 raw = _gather_raw_state(model, data, base_body_id, contact_ids)
             tita_state, x0, theta_prev = mpc.process_state(*raw, theta_prev)
+            if not estimated:
+                x0_true = x0
+            q_ctrl = est.qpos if estimated else data.qpos.copy()     # what the controller measures
+            v_ctrl = est.qvel if estimated else data.qvel.copy()
 
         if mpc_due:
             tic = time.perf_counter()
             if getattr(mpc, "needs_full_state", False):
                 # Whole-body MPC: measured qpos/qvel and the ground height under each wheel
                 # (contact points of the state estimate). See D-31 in docs/DECISIONS.md.
-                mpc_state, _ = mpc.run(mpc_state, x0[None, :], jnp.asarray(cmd)[None, :],
-                                       qpos=jnp.asarray(data.qpos.copy())[None, :],
-                                       qvel=jnp.asarray(data.qvel.copy())[None, :],
+                new_state, _ = mpc.run(mpc_state, x0[None, :], jnp.asarray(cmd)[None, :],
+                                       qpos=jnp.asarray(q_ctrl)[None, :],
+                                       qvel=jnp.asarray(v_ctrl)[None, :],
                                        ground=jnp.asarray([[tita_state[8], tita_state[11]]]))
+                delay = 0
+                if estimated and k > 0:      # the plan takes effect after the solve time (D-74)
+                    lo, hi = config.mpc_delay_ms
+                    delay = int(np.clip(round(rng.uniform(lo, hi) / (1e3 * dt)), 0, mpc_period - 1))
+                if delay:
+                    plan_pending = (k + delay, k, new_state)
+                else:
+                    mpc_state = new_state
             else:
                 mpc_state, _ = mpc.run(mpc_state, x0[None, :], jnp.asarray(cmd)[None, :])
-            jax.block_until_ready(mpc_state.sol.a)
+            jax.block_until_ready((plan_pending[2] if plan_pending else mpc_state).sol.a)
             mpc_ms.append(1e3 * (time.perf_counter() - tic))
-            prof = np.asarray(mpc_state.ref_rate[0])
+            prof = np.asarray((plan_pending[2] if plan_pending else mpc_state).ref_rate[0])
 
         if wbc_due:
             tic = time.perf_counter()
-            mpc_state, tau, _, _, _, _ = mpc.whole_body_run(
-                mpc_state, x0,
-                jnp.asarray(data.qpos.copy())[None, :], jnp.asarray(data.qvel.copy())[None, :],
-                tita_state[6:9][None, :], tita_state[9:12][None, :],
-                tita_state[12:15][None, :], tita_state[15:18][None, :],
-            )
-            tau_np = np.asarray(tau[0])
+            if drive_pd:
+                # Drive-level PD (D-87): setpoints and gains go to the motors; the PD runs on their encoders below.
+                mpc_state, u_ff, q_des, dq_des = mpc.whole_body_setpoints(mpc_state)
+                cmd_drv = (u_ff, q_des, dq_des, np.asarray(config.wb_kp, float), np.asarray(config.wb_kd, float))
+                tau_np = np.clip(u_ff + cmd_drv[3] * (q_des - q_ctrl[7:]) + cmd_drv[4] * (dq_des - v_ctrl[6:]),
+                                 -tau_lim, tau_lim)      # what the controller expects, for the log only
+                pending.append((k + latency, cmd_drv))
+            else:
+                mpc_state, tau, _, _, _, _ = mpc.whole_body_run(
+                    mpc_state, x0,
+                    jnp.asarray(q_ctrl)[None, :], jnp.asarray(v_ctrl)[None, :],
+                    tita_state[6:9][None, :], tita_state[9:12][None, :],
+                    tita_state[12:15][None, :], tita_state[15:18][None, :],
+                )
+                tau_np = np.asarray(tau[0])
+                pending.append((k + latency, tau_np))
             wbc_ms.append(1e3 * (time.perf_counter() - tic))
-            pending.append((k + latency, tau_np))
 
             # Log at the WBC rate (100 Hz): cheap and enough for tracking metrics.
-            x0_np = np.asarray(x0)
+            x0_np = np.asarray(x0_true)        # metrics from the true state
             base_zaxis = data.xmat[base_body_id].reshape(3, 3)[:, 2]
             tilt = float(np.arccos(np.clip(base_zaxis[2], -1.0, 1.0)))
             com_h = float(x0_np[2] - x0_np[8])  # CoM z above wheel-contact midpoint z
@@ -323,11 +379,19 @@ def run_episode(mpc, model, scenario, pert=None, state="true"):
                 break
 
         while pending and pending[0][0] <= k:   # torques whose latency has elapsed
-            data.ctrl[:] = pending.popleft()[1]
+            if drive_pd:
+                drv = pending.popleft()[1]
+            else:
+                data.ctrl[:] = pending.popleft()[1]
+        if drive_pd and drv is not None:         # the drivers' PD at every physics step, on the true joint state
+            u_ff, q_des, dq_des, kp_d, kd_d = drv
+            data.ctrl[:] = np.clip(u_ff + kp_d * (q_des - data.qpos[7:]) + kd_d * (dq_des - data.qvel[6:]),
+                                   -tau_lim, tau_lim)
         if pert is not None:
             data.xfrc_applied[base_body_id] = pert.push_wrench(t, data.xmat[base_body_id])
         mujoco.mj_step(model, data)
 
+    config.torque_lookahead_ms = lookahead_cfg
     traj = {k: np.asarray(v) for k, v in log.items()}
     t_arr, cmd_arr = traj["t"], traj["cmd"]
     steady = np.array([time_since_change(segments, ti) >= SETTLE_S for ti in t_arr], dtype=bool)

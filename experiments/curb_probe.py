@@ -63,7 +63,7 @@ class Recorder:
         self.rows.append([d.time, s.tele.MODES.index(s.tele.mode),
                           np.degrees(np.arctan2(R[2, 1], R[2, 2])), -np.degrees(np.arcsin(np.clip(R[2, 0], -1, 1))),
                           np.degrees(np.arccos(np.clip(R[2, 2], -1, 1))), *np.degrees(d.qvel[3:6]),
-                          *d.subtree_com[s.base], *d.subtree_linvel[s.base], *s.measure().ground, self.face])
+                          *d.subtree_com[s.base], *d.subtree_linvel[s.base], *s.true_measure().ground, self.face])
         self.face = 0.0
 
     def metrics(self, t0, t1):
@@ -100,8 +100,16 @@ def scene(h, rng, disturb, friction=1.0):
     return (pert.apply_model(model) if pert else model), pert
 
 
-def start(model, wb, off, pert):
-    s = TitaSim(model, be.config, wb)
+def sensor_seed(start_seed):
+    """Seed of the sensor noise, biases and solve delays of one episode (D-88). Default (-1): 10000 + the start's seed,
+    so every start has its own realization (the same for every controller variant: paired). >= 0: that seed for every
+    episode (0 = all results before D-88, which therefore sampled a single noise realization)."""
+    k = OPT.get("sensor_seed", -1)
+    return 10000 + start_seed if k < 0 else k
+
+
+def start(model, wb, off, pert, seed=0):
+    s = TitaSim(model, be.config, wb, seed=sensor_seed(seed))   # sensor noise / solve delays (D-88)
     s.curb_params = CurbParams(**OPT["curb"])
     s.step_weights = dict(OPT["step_w"])
     mujoco.set_mjcb_passive(se.motor_speed_limit(se.WHEEL_SPEED["urdf"]))
@@ -124,11 +132,11 @@ def run_roll(wb, h, v, level, seed, traces):
             s.cmd.vx = v
         s.step()
         rec.sample()
-        g = s.measure().ground
+        g = s.true_measure().ground
         if rec.rows and rec.rows[-1][4] > 57 or not np.all(np.isfinite(s.data.qpos)):
             res = "fell"
             break
-        if t_hit is None and s.measure().contacts[:, 0].max() > EDGE - 0.1:
+        if t_hit is None and s.true_measure().contacts[:, 0].max() > EDGE - 0.1:
             t_hit = s.data.time
         if np.all(g > 0.5 * h):
             t_up = t_up or s.data.time
@@ -146,7 +154,7 @@ def run_climb(wb, h, seed, disturb, hold, traces):
     rng = np.random.default_rng(1000 + seed)                     # same starts as curb_climb_eval.py
     off = np.array([rng.uniform(-0.15, 0.1), rng.uniform(-0.3, 0.3), rng.uniform(-0.2, 0.2)])
     model, pert = scene(h, rng, disturb)
-    s = start(model, wb, off, pert)
+    s = start(model, wb, off, pert, seed)
     s.cmd.request = "curb_up"
     rec = Recorder(s, h)
     t_step1 = t_half = t_f9 = t_top = None
@@ -171,7 +179,7 @@ def run_climb(wb, h, seed, disturb, hold, traces):
         if mode == "walk" and t_f9 is not None:
             t_top = t_top or t
             if t > t_top + 3.0:
-                res = "success" if np.all(s.measure().ground > 0.5 * h) else "rolled off"
+                res = "success" if np.all(s.true_measure().ground > 0.5 * h) else "rolled off"
                 break
     m1 = {f"{k}_1": v for k, v in rec.metrics(t_step1 or 0.0, t_half or t).items()}
     m2 = {f"{k}_2": v for k, v in rec.metrics(t_f9 or t, t).items()} if t_f9 else {}
@@ -192,6 +200,9 @@ def main():
     p.add_argument("--levels", nargs="+", type=int, default=[2])
     p.add_argument("--seeds", type=int, default=10)
     p.add_argument("--seed0", type=int, default=0)
+    p.add_argument("--sensor_seed", type=int, default=-1,
+                   help="seed of the sensor noise and solve delays; -1 (default): one per start (D-88); "
+                        "0: the single realization used by every result before D-88")
     p.add_argument("--hold", type=float, default=1.0, help="s between one wheel up and F9")
     p.add_argument("--disturb", action="store_true")
     p.add_argument("--traces", default=None, help="folder for 100 Hz traces")
@@ -202,6 +213,7 @@ def main():
     a = p.parse_args()
     for key, args in (("curb", a.curb), ("step_w", a.step_w)):
         OPT[key] = {k: eval(v) for k, v in (x.split("=") for x in args)}
+    OPT["sensor_seed"] = a.sensor_seed
     print("options", OPT, flush=True)
     out = os.path.abspath(a.out)
     traces = os.path.abspath(a.traces) if a.traces else None

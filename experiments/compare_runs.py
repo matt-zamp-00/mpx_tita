@@ -2,8 +2,9 @@
 
 Each argument is NAME=DIR[,DIR...]: the metrics.csv files of the run directories are concatenated
 (e.g. one directory per scene). Cases are matched on (scene, scenario, seed). For every pair of
-controllers: successes, the discordant pairs (fixed / broken) and the exact two-sided McNemar p
-(binomial test on the discordant pairs). Also per scene, the curb crossings, and tracking error
+controllers: successes, the discordant pairs (fixed / broken), the exact two-sided McNemar p
+(binomial test on the discordant pairs) and a paired bootstrap 95 % CI of the survival difference; per controller
+a 95 % Wilson interval of the survival rate; paired bootstrap CIs of the tracking differences (D-80). Also per scene, the curb crossings, and tracking error
 (mean steady rmse_v / rmse_w on cases both survive).
 
 Usage:
@@ -11,8 +12,33 @@ Usage:
 """
 import csv
 import math
+import random
 import sys
 from collections import OrderedDict
+
+N_BOOT = 10000
+
+
+def wilson(k, n, z=1.96):
+    """95 % Wilson score interval of a proportion k / n [@wilson1927probable]: unlike k/n +- z se it stays inside
+    [0, 1] and is not degenerate near 100 %, where the survival rates are."""
+    if n == 0:
+        return 0.0, 1.0
+    p = k / n
+    c = (p + z * z / (2 * n)) / (1 + z * z / n)
+    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / (1 + z * z / n)
+    return max(0.0, c - h), min(1.0, c + h)
+
+
+def boot_ci(values, stat=lambda v: sum(v) / len(v), n_boot=N_BOOT, seed=0):
+    """95 % percentile interval of a statistic over cases, resampling the cases with replacement
+    [@efron1993bootstrap]; paired data stay paired because one value per case is resampled."""
+    rng = random.Random(seed)
+    n = len(values)
+    if n == 0:
+        return float("nan"), float("nan")
+    stats = sorted(stat([values[rng.randrange(n)] for _ in range(n)]) for _ in range(n_boot))
+    return stats[int(0.025 * n_boot)], stats[int(0.975 * n_boot) - 1]
 
 
 def load(dirs):
@@ -86,7 +112,15 @@ def main(args):
         for b in names[i + 1:]:
             fixed = sum((not ok(runs[a][k])) and ok(runs[b][k]) for k in keys)
             broken = sum(ok(runs[a][k]) and not ok(runs[b][k]) for k in keys)
-            print(f"  {a} -> {b}: {fixed} fixed / {broken} broken, p = {mcnemar(fixed, broken):.3g}")
+            d = [int(ok(runs[b][k])) - int(ok(runs[a][k])) for k in keys]
+            lo, hi = boot_ci(d)
+            print(f"  {a} -> {b}: {fixed} fixed / {broken} broken, p = {mcnemar(fixed, broken):.3g}, "
+                  f"survival difference {100 * sum(d) / len(d):+.1f} pp, 95 % CI [{100 * lo:+.1f}, {100 * hi:+.1f}] pp")
+    print("\nSurvival, 95 % Wilson interval:")
+    for n in names:
+        k = sum(ok(runs[n][kk]) for kk in keys)
+        lo, hi = wilson(k, len(keys))
+        print(f"  {n:12s} {k}/{len(keys)} = {100 * k / len(keys):.1f} % [{100 * lo:.1f}, {100 * hi:.1f}]")
     print("\nTracking on cases every controller survives (mean steady rmse):")
     both = [k for k in keys if all(ok(runs[n][k]) for n in names)]
     for n in names:
@@ -96,6 +130,14 @@ def main(args):
         mpc = [float(runs[n][k]["mpc_ms_mean"]) for k in keys]
         print(f"  {n:12s} n={len(both)} rmse_v {sum(rv) / len(rv):.4f} rmse_w {sum(rw) / len(rw):.4f} "
               f"max tilt {sum(tl) / len(tl):.1f} deg, mpc {sum(mpc) / len(mpc):.1f} ms")
+    if len(names) > 1 and both:
+        print("\nPaired tracking differences vs the first controller (mean over common cases, 95 % bootstrap CI):")
+        a = names[0]
+        for n in names[1:]:
+            for key, lab in (("rmse_v_steady", "rmse_v"), ("rmse_w_steady", "rmse_w")):
+                d = [float(runs[n][k][key]) - float(runs[a][k][key]) for k in both]
+                lo, hi = boot_ci(d)
+                print(f"  {n} - {a} {lab}: {sum(d) / len(d):+.4f} [{lo:+.4f}, {hi:+.4f}]")
 
 
 if __name__ == "__main__":

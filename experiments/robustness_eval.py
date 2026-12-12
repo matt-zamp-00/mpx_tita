@@ -35,9 +35,10 @@ SWEEP_SCENARIOS = ["stand", "vx_step", "turn", "arc"]
 STATE = "true"   # set from --state in main()
 
 
-def run_and_print(mpc, model, scene, scenario, pert, label):
+def run_and_print(mpc, model, scene, scenario, pert, label, seed=0):
     tic = time.perf_counter()
-    metrics, _ = be.run_episode(mpc, model, be.SCENARIOS[scenario], pert, state=STATE)
+    # seed: sensor noise and solve delays with --state estimated (paired across controllers, D-70)
+    metrics, _ = be.run_episode(mpc, model, be.SCENARIOS[scenario], pert, state=STATE, seed=seed)
     status = f"FELL at {metrics['fall_time_s']:.2f}s" if metrics["fell"] else "ok"
     print(f"[{scene:6s} {scenario:9s} {label:26s}] {status:14s} rmse_v {metrics['rmse_v_steady']:.3f} "
           f"rmse_w {metrics['rmse_w_steady']:.3f} tilt {metrics['max_tilt_deg']:5.1f}deg "
@@ -60,10 +61,11 @@ def mode_sweep(args, mpc):
         for factor, value in cases:
             pert = P.Perturbation() if factor == "nominal" else P.Perturbation(**{factor: value})
             for scenario in args.scenarios:
-                label = "nominal" if factor == "nominal" else f"{factor}={value:g}"
-                m = run_and_print(mpc, model, scene, scenario, pert, label)
-                rows.append(dict(scene=scene, scenario=scenario, factor=factor,
-                                 value=value if value is not None else float("nan"), **m))
+                for sseed in range(args.sensor_seeds):
+                    label = "nominal" if factor == "nominal" else f"{factor}={value:g}"
+                    m = run_and_print(mpc, model, scene, scenario, pert, f"{label} s{sseed}", seed=sseed)
+                    rows.append(dict(scene=scene, scenario=scenario, factor=factor, sensor_seed=sseed,
+                                     value=value if value is not None else float("nan"), **m))
 
     # Summary: per (scene, factor, value), success over the scenarios.
     summary = []
@@ -102,7 +104,8 @@ def mode_random(args, mpc):
             for seed in range(args.seeds):
                 rng = np.random.default_rng([args.base_seed, seed, list(be.SCENARIOS).index(scenario)])
                 pert = P.sample(rng, be.SCENARIOS[scenario]["duration"], P.RANGES[args.ranges])
-                m = run_and_print(mpc, model, scene, scenario, pert, f"seed {seed}")
+                m = run_and_print(mpc, model, scene, scenario, pert, f"seed {seed}",
+                                  seed=1000 * args.base_seed + seed)
                 rows.append(dict(scene=scene, scenario=scenario, seed=seed, **m,
                                  **{f"p_{k}": v for k, v in pert.as_dict().items()}))
     summary = be.summarize([dict(r, repeat=r["seed"]) for r in rows])
@@ -122,6 +125,11 @@ def main():
     parser.add_argument("--factors", nargs="+", default=list(P.SWEEP), choices=list(P.SWEEP),
                         help="sweep mode: factors to vary")
     parser.add_argument("--seeds", type=int, default=5, help="random mode: perturbations per scenario")
+    parser.add_argument("--levels", nargs="+", type=float, default=None,
+                        help="sweep mode: levels of the swept factors (replace perturbations.SWEEP; nominal kept first)")
+    parser.add_argument("--sensor-seeds", type=int, default=1,
+                        help="sweep mode: repeats of each case with different sensor noise / solve delays "
+                             "(--state estimated), seeds 0..n-1, paired across variants (D-87)")
     parser.add_argument("--base-seed", type=int, default=0, help="random mode: changes the whole set")
     parser.add_argument("--ranges", default="main", choices=list(P.RANGES),
                         help="random mode: perturbations.RANGES preset (main = payload 0-2 kg)")
@@ -137,6 +145,9 @@ def main():
     parser.add_argument("--tag", default=None, help="default: baseline_<ranges> / baseline_hard")
     parser.add_argument("--out", default=os.path.join(be.dir_path, "results"))
     args = parser.parse_args()
+    if args.mode == "sweep" and args.levels is not None:
+        for f in args.factors:
+            P.SWEEP[f] = [P.SWEEP[f][0]] + list(args.levels)
     if args.mode == "sweep" and args.hard:
         args.factors = list(P.HARD_AXES)
         if args.scenarios is None:

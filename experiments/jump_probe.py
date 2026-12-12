@@ -25,13 +25,14 @@ EDGE = 0.5          # m, x of the face of the rise
 
 
 class WheelRecorder(Recorder):
-    """Recorder of curb_probe.py plus the wheel centres (x, z) and contact flags, for the jump traces."""
+    """Recorder of curb_probe.py plus the wheel centres (x, z) and contact flags, for the jump traces.
+    Metrics and success read the simulator's exact state (true_measure), not the controller's view (D-82)."""
 
     def sample(self):
         n = len(self.rows)
         super().sample()
         if len(self.rows) > n:
-            m = self.s.measure()
+            m = self.s.true_measure()
             mod, d = self.s.model, self.s.data
             spin = [d.qvel[mod.jnt_dofadr[mod.actuator_trnid[a, 0]]] for a in (3, 7)]
             self.rows[-1] += [m.centres[0, 0], m.centres[0, 2], m.centres[1, 0], m.centres[1, 2], float(m.on[0]), float(m.on[1]),
@@ -64,7 +65,8 @@ def run(wb, kind, h, length, seed, disturb, traces):
     rng = np.random.default_rng(2000 + seed)
     off = np.array([rng.uniform(-1.0, -0.85), rng.uniform(-0.3, 0.3), rng.uniform(-0.15, 0.15)])
     model, pert = scene(kind, h, length, rng, disturb)
-    s = TitaSim(model, be.config, wb)
+    k = OPT.get("sensor_seed", -1)        # sensor noise / solve delays: one realization per start by default (D-88)
+    s = TitaSim(model, be.config, wb, seed=20000 + seed if k < 0 else k)
     s.jump_params = JumpParams(**OPT["jump"])
     s.step_weights = dict(OPT["step_w"])
     s.free_wheels_air = bool(OPT.get("free_wheels", False))
@@ -90,7 +92,7 @@ def run(wb, kind, h, length, seed, disturb, traces):
             res = "fell"
             break
         if mode == "jump_over" and cl is not None and cl.phase == "jump" and cl.planner.t0 is not None:
-            m = s.measure()
+            m = s.true_measure()
             over = [(c[0] > EDGE - 0.0) and (kind == "curb" or c[0] < EDGE + length) for c in m.centres]
             for i in range(2):
                 if over[i] and not m.on[i]:
@@ -101,8 +103,8 @@ def run(wb, kind, h, length, seed, disturb, traces):
                 res = "aborted"
                 break
             if t > t_end + 2.0:
-                g = s.measure().ground
-                past = s.measure().centres[:, 0].min() > EDGE + (0 if kind == "curb" else length)
+                g = s.true_measure().ground
+                past = s.true_measure().centres[:, 0].min() > EDGE + (0 if kind == "curb" else length)
                 res = "success" if np.all(np.abs(g - expect) < 0.5 * h) and past else "short"
                 break
     ev = [e for e in s.tele.events if not str(e[1]).startswith(("walk",))]
@@ -129,10 +131,14 @@ def main():
     p.add_argument("--jump", nargs="+", default=[], metavar="KEY=VALUE", help="JumpParams, e.g. acc=8")
     p.add_argument("--step_w", nargs="+", default=[], metavar="KEY=VALUE")
     p.add_argument("--grid", default=None, help="JSON list of {name, jump, step_w}: one process runs every set")
+    p.add_argument("--sensor_seed", type=int, default=-1,
+                   help="seed of the sensor noise and solve delays; -1 (default): 20000 + start seed (D-88); "
+                        "0: the single realization used by every result before D-88")
     p.add_argument("--out", required=True)
     a = p.parse_args()
     for key, args in (("jump", a.jump), ("step_w", a.step_w)):
         OPT[key] = {k: eval(v) for k, v in (x.split("=") for x in args)}
+    OPT["sensor_seed"] = a.sensor_seed
     out = os.path.abspath(a.out)
     traces = os.path.abspath(a.traces) if a.traces else None
     if traces:
