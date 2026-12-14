@@ -353,7 +353,14 @@ class WholeBodyMPCWrapper:
             mem = self._cold_memory(X, U, parameter)
             memory = (X, U, mem["V"], mem["Veq"], mem["Vineq"], mem["slack"], mem["reg"])
         else:
-            memory = (state.X, state.U, state.V, state.Veq, state.Vineq, state.slack, state.reg)
+            Vineq, slack = state.Vineq, state.slack
+            if self.term is not None and bool(getattr(self.config, "wb_term_gate_reset", False)):
+                # Rows switched off by the gate are the constant -1. Warm-started with the slack (~1e-10) and
+                # multiplier they had while active, the interior-point step blows the multiplier up (D-93).
+                k, off = wb.N_INEQ_TERM, (sched["term_gate"] < 0.5)[:, None, None]
+                slack = slack.at[:, :, -k:].set(jnp.where(off, 1.0, slack[:, :, -k:]))
+                Vineq = Vineq.at[:, :, -k:].set(jnp.where(off, 1e-8, Vineq[:, :, -k:]))
+            memory = (state.X, state.U, state.V, state.Veq, Vineq, slack, state.reg)
         solve = self._solve_cold if cold else self._solve
         X, U, V, Veq, Vineq, slack, reg = solve(reference, parameter, W, x_full, *memory)
         sh = self.shift_warm_start

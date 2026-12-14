@@ -114,6 +114,15 @@ wb_omega0 = "reference"
 # last stage's state while rolling (Scianca et al.; the reduced MPC's D-13). None = terminal cost only.
 # On by default since D-78 (benchmark v2: not worse in survival, comparable tracking).
 wb_terminal_constraint_eps = 0.005
+# When a maneuver schedule switches the rows of that constraint off, restart their slack and multiplier from the
+# values of an inactive row (D-93; default since D-95). False = the base frozen in D-92 (tag base-frozen-d92), in
+# which the values left from rolling destabilise the solver at the start of a jump.
+wb_term_gate_reset = True
+# Safety stop (D-94): go to idle (joint damping only) when the base tilt exceeds safety_tilt_deg, or a leg joint is
+# faster than safety_dq_leg for safety_dq_steps consecutive physics steps. None = off (the frozen base, D-92).
+safety_tilt_deg = None      # deg
+safety_dq_leg = None        # rad/s; DDT's URDF limits the leg joints to 15 rad/s
+safety_dq_steps = 5
 # Terminal cost of the whole-body MPC (D-79): "heuristic" = stage state terms + capture point (D-33);
 # "lqr" = quasi-infinite-horizon cost 1/2 e' P e while rolling, P of the DARE of the model linearised at the steady
 # state of height wb_terminal_lqr_h, with the stage cost's own weights, times wb_terminal_lqr_scale (tita_wb_lqr).

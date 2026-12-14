@@ -95,6 +95,7 @@ class TitaSim:
         self.tau_lim = np.asarray(getattr(self.cfg, "wb_tau_max", np.inf), float)
         self.drv_delay = int(getattr(self.cfg, "drive_pd_delay_steps", 0))
         self.drv_hist = collections.deque(maxlen=self.drv_delay + 1)
+        self.n_fast = 0                           # consecutive steps with a leg joint too fast (D-94)
         self.push = None                          # optional function t -> force on the base (6,)
         self.pending = None                       # (physics step it takes effect, step it was solved, plan) D-74
         self.ground_hint = None                   # planned ground under each wheel during a maneuver (D-73)
@@ -192,6 +193,7 @@ class TitaSim:
         c_z = centres[:, 2].mean() - cfg.wheel_radius
         R = v.xmat[ids.base].reshape(3, 3)
         fwd = np.array([R[0, 0], R[1, 0]]) / max(np.hypot(R[0, 0], R[1, 0]), 1e-6)
+        self._safety_stop(R, v.qvel[6:])
         kind, out = tele.step(v.qpos[7:].copy(), v.qvel[6:].copy(), pcom[2] - c_z, vcom[2],
                               float(fwd @ vcom[:2]), sum(self.touching()))
         if kind == "pd":
@@ -220,6 +222,26 @@ class TitaSim:
             d.xfrc_applied[self.base] = self.push(d.time)
         mujoco.mj_step(self.model, d)
         self.k += 1
+
+    def _safety_stop(self, R, dq):
+        """Idle (joint damping) when the robot has tipped over or the legs run away, from the controller's view
+        (D-94). The DDT joint routines are left alone: they start and end folded on the ground."""
+        tilt_max, dq_max = getattr(self.cfg, "safety_tilt_deg", None), getattr(self.cfg, "safety_dq_leg", None)
+        if self.tele.mode in JOINT_MODES:
+            self.n_fast = 0
+            return
+        fast = dq_max is not None and np.abs(dq[[0, 1, 2, 4, 5, 6]]).max() > dq_max
+        self.n_fast = self.n_fast + 1 if fast else 0
+        tilt = np.degrees(np.arccos(np.clip(R[2, 2], -1.0, 1.0)))
+        why = None
+        if tilt_max is not None and tilt > tilt_max:
+            why = f"tilt {tilt:.0f} deg"
+        elif self.n_fast >= int(getattr(self.cfg, "safety_dq_steps", 5)):
+            why = f"leg joint speed {np.abs(dq[[0, 1, 2, 4, 5, 6]]).max():.0f} rad/s"
+        if why is not None:
+            self.tele.events.append((round(self.tele.t, 3), f"safety stop: {why}"))
+            self.tele.cmd.stop()
+            self.tele.cmd.request = "idle"
 
     def solve_delay_steps(self):
         """Physics steps between the measurement a plan starts from and the plan taking effect (D-74):
