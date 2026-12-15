@@ -294,10 +294,13 @@ class Teleop:
             c.stop()
             c.level_pose()
             self.climber = JumpClimber(self.wb["N"], self.wb["dt"], self.wb["r"], self.wb.get("jump_params"))
-            self.climber.plan(self.wb["terrain"], self.wb["measure"]())
+            if self.wb.get("curb") is not None:                    # look for the curb with the ToF sensors (D-97)
+                self.climber.start_search(self.wb["curb"], self.t)
+            else:
+                self.climber.plan(self.wb["terrain"], self.wb["measure"]())
             self.events.append((round(self.t, 3), self.climber.info or self.climber.phase))
             self.v_cmd = speed
-            if self.climber.phase == "runup":
+            if self.climber.phase in ("runup", "search"):
                 self._enter("jump_over")
             else:
                 self.climber = None
@@ -409,17 +412,23 @@ class Teleop:
 
         if m == "jump_over":                                  # D-67
             cl = self.climber
-            if cl.phase in ("runup", "backup"):
+            if cl.phase in ("search", "runup", "backup"):
                 if round(self.t / self.dt) % 2 == 0:
-                    self.jo_cmd = cl.runup(self.wb["measure"](), speed, com_h)
+                    if cl.phase == "search":
+                        self.jo_cmd = cl.search(self.wb["measure"](), self.t, c.height)
+                        if cl.phase != "search":
+                            self.events.append((round(self.t, 3), cl.info or cl.phase))
+                    else:
+                        cl.refresh(self.wb["measure"])
+                        self.jo_cmd = cl.runup(self.wb["measure"](), speed, com_h, self.t)
                 vx, wz, h = getattr(self, "jo_cmd", (self.v_cmd, 0.0, cl.p.crouch))
                 self.v_cmd = rate_limit(self.v_cmd, vx, 3.0, self.dt)     # m/s^2, run-up acceleration
                 self.h_ref = rate_limit(self.h_ref, h, 2 * p.height_rate, self.dt)
                 if cl.phase == "jump":
                     self.planner = cl.planner
                     self.events.append((round(self.t, 3), "take-off"))
-                elif cl.phase == "aborted":
-                    self.events.append((round(self.t, 3), f"aborted {cl.miss}"))
+                elif cl.phase not in ("search", "runup", "backup"):      # aborted, or no curb to jump on found
+                    self.events.append((round(self.t, 3), f"aborted {getattr(cl, 'miss', cl.phase)}"))
                     self.climber = None
                     self._enter("walk")
                 return self._mpc(self.v_cmd, wz, self.h_ref)

@@ -78,16 +78,18 @@ def run(wb, kind, h, length, seed, disturb, traces):
     rec = WheelRecorder(s, h)
     res, t_req, t_end, clear = "timeout", 1.0, None, np.inf
     expect = h if kind == "curb" else 0.0
-    plan = None
-    while s.data.time < 9.0:
+    plan, edge_err = None, np.nan
+    while s.data.time < (9.0 if s.tof is None else 22.0):
         if t_req is not None and s.data.time >= t_req:
             s.cmd.request, t_req = "jump_over", None
         s.step()
         rec.sample()
         mode, t = s.tele.mode, s.data.time
         cl = s.tele.climber
-        if cl is not None and plan is None and cl.planner is not None:
+        if cl is not None and (plan is None or s.tof is not None) and cl.planner is not None:
             plan = cl.planner
+        if cl is not None and cl.phase == "jump" and np.isnan(edge_err):      # planned minus true distance to the edge
+            edge_err = cl.distance(s.measure()) - (EDGE - s.true_measure().contacts[:, 0].max())
         if rec.rows and rec.rows[-1][4] > 57 or not np.all(np.isfinite(s.data.qpos)):
             res = "fell"
             break
@@ -111,10 +113,14 @@ def run(wb, kind, h, length, seed, disturb, traces):
                 res = "success" if np.all(np.abs(g - expect) < 0.5 * h) and past else "short"
                 break
     ev = [e for e in s.tele.events if not str(e[1]).startswith(("walk",))]
+    err = {}
+    if s.curb is not None and s.curb.best is not None:       # curb estimate at take-off against the truth (D-97)
+        err = dict(est_h=s.curb.best[2] - h, est_sd_s=s.curb.sd[0])
+    err["edge_err"] = edge_err
     r = dict(kind=kind, h=h, length=length, seed=seed, disturb=disturb, result=res,
              vx=getattr(plan, "vx", np.nan), d_trig=getattr(plan, "d_trig", np.nan),
              clear_min=clear if np.isfinite(clear) else np.nan, **rec.metrics(1.0, s.data.time),
-             events=" | ".join(f"{t:.2f} {e}" for t, e in ev))
+             **err, events=" | ".join(f"{t:.2f} {e}" for t, e in ev))
     if traces:
         rec.save(os.path.join(traces, f"{kind}_h{h:.3f}_s{seed}{'_d' if disturb else ''}.npz"))
     return r

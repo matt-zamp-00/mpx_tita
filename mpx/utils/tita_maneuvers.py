@@ -187,6 +187,14 @@ class JumpParams:
                                    # 1e5 -> 1e4, the body pitched over in the longer flight; on curbs 1e5 stays (D-68)
     tuck_past: bool = False        # obstacle: keep the legs pulled up until the wheels are past its far end (D-68)
     xy_takeoff: bool = False       # in flight: wheel targets keep their take-off offset from the CoM (D-68)
+    search_speed: float = 0.3      # m/s, search_wait s standing, search_time s at most: looking for the curb with the
+    search_wait: float = 1.0       # ToF sensors (D-97)
+    search_time: float = 8.0
+    a_runup_tof: float = 1.0       # m/s^2, acceleration measured in the run-ups (a_runup is optimistic): with the ToF
+                                   # sensors the room for the run-up is checked with it, and the robot backs up if short
+    align_yaw: float = 0.03        # rad, with the ToF sensors the robot faces the curb before it starts to run ...
+    align_hold: float = 0.5        # s, ... steadily (the turning has a lag and overshoots) ...
+    align_time: float = 6.0        # s, ... for at most this long (it turns slowly)
     a_runup: float = 1.5           # m/s^2, acceleration assumed when checking the run-up length (the command
                                    # ramps at 3 m/s^2; the MPC follows it with a lag)
 
@@ -418,17 +426,53 @@ class JumpClimber:
                      f"high: " + self.planner.summary())
         self.phase = "runup" if self.planner.ok else "infeasible"
 
+    # ---- with the ToF sensors (D-97): search, then keep correcting the plan during the run-up ----------------
+    def start_search(self, curb, t):
+        curb.reset()
+        self.curb, self.t_search, self.n_used, self.phase = curb, t, 0, "search"
+
+    def search(self, meas, t, height):
+        """(vx, wz, h): drive slowly forward until the estimator accepts a curb, then plan the jump."""
+        wait = t - self.t_search < self.p.search_wait                # a first look standing still, always completed
+        if self.curb.ok and not wait:
+            self.plan(self.curb.terrain, meas)
+            self.n_used, self.t_align, self.t_off_yaw = self.curb.n, None, -np.inf
+        elif t - self.t_search > self.p.search_time:
+            self.phase = "nothing ahead"
+        return (0.0 if wait or self.phase != "search" else self.p.search_speed), 0.0, height
+
+    def refresh(self, measure):
+        """New curb estimate during the run-up: recompute the edge, the direction and the flight. The thrust chosen
+        first is kept (the crouch cannot change on the way)."""
+        curb = getattr(self, "curb", None)
+        if curb is None or not curb.ok or curb.n == self.n_used:
+            return
+        self.n_used = curb.n
+        keep = (self.phase, self.p, self.planner, self.fwd, self.edge, self.info)
+        self.p = replace(self.p, thrusts=((self.p.acc, self.p.crouch),))
+        self.plan(curb.terrain, measure())
+        if self.phase != "runup":                                    # a worse estimate: go on with the last plan
+            _, self.p, self.planner, self.fwd, self.edge, self.info = keep
+        self.phase = keep[0]
+
     def distance(self, meas):
         """Distance from the wheel contacts to the rise along the run-up direction (the nearer wheel)."""
         return min(float(np.dot(self.edge[i] - meas.contacts[i, :2], self.fwd)) for i in range(2))
 
-    def runup(self, meas, speed, com_h):
+    def runup(self, meas, speed, com_h, t=0.0):
         """(vx, wz, h) commands of the run-up; switches to "jump" at the take-off distance."""
         pl, p = self.planner, self.p
         d = self.distance(meas)
         heading = np.arctan2(*self.fwd[::-1]) - meas.yaw
         heading = (heading + np.pi) % (2 * np.pi) - np.pi
-        run = pl.d_trig + pl.vx ** 2 / (2.0 * p.a_runup) + 0.1          # distance needed to reach the speed
+        tof = getattr(self, "curb", None) is not None                     # D-97
+        run = pl.d_trig + pl.vx ** 2 / (2.0 * (p.a_runup_tof if tof else p.a_runup)) + 0.1     # to reach the speed
+        if tof and self.phase == "runup" and not getattr(self, "started", False) and d >= run - 0.05:
+            self.t_align = t if self.t_align is None else self.t_align
+            if abs(heading) > p.align_yaw:
+                self.t_off_yaw = t
+            if t - max(self.t_off_yaw, self.t_align) < p.align_hold and t - self.t_align < p.align_time:
+                return 0.0, float(np.clip(1.2 * heading, -0.5, 0.5)), p.crouch
         if self.phase == "runup" and not getattr(self, "started", False):
             if d < run and not getattr(self, "backed", False):           # too close: back up first
                 self.phase = "backup"

@@ -141,6 +141,15 @@ wb_terminal_lqr_scale = 1.0
 sensing = "estimated"
 sensor_params = {}          # overrides of tita_estimator.SensorParams (noise, bias, delay), e.g. {"acc_bias": 0.2}
 estimator_params = {}       # overrides of tita_estimator.EstimatorParams (filter noise, contact thresholds)
+# Where the jump onto a curb (F10) gets the curb from (D-97), with sensing = "estimated":
+#   "map": exact terrain around the robot (privileged stand-in, D-75); map_err = (m along the heading, m height)
+#          shifts the edge away from the robot and raises the curb, to measure what error the jump tolerates
+#   "tof": only the two simulated ToF sensors and the curb estimator (mpx/utils/tita_tof.py). Curbs only: obstacles
+#          to jump over and the curb climb F8/F9 still need the map
+terrain_source = "map"
+map_err = (0.0, 0.0)
+tof_params = {}             # overrides of tita_tof.ToFParams
+curb_est_params = {}        # overrides of tita_tof.CurbEstParams
 mpc_delay_ms = (4.0, 8.0)   # time from the measurement to the new plan taking effect: uniform per solve (D-74)
 # Extra physics steps (2 ms each) from a torque command to the motors, on top of the 2 ms sensor delay of
 # SensorParams.delay_steps and the zero-order hold of the 500 Hz loop (D-74). 0: one read-compute-write cycle

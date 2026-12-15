@@ -105,6 +105,35 @@ def _start_folded(model, data):
     data.time = 0.0
 
 
+def _draw_tof(viewer, sim):
+    """What the robot believes: the last ToF readings (yellow) and the estimated curb edge (red: not accepted yet,
+    green: used by the planner). Both are moved from the estimator's frame to the world for drawing only (D-97)."""
+    scn, est, n = viewer.user_scn, sim.curb, 0
+    pe, pt = sim.est.d.xpos[sim.est_ids.base], sim.data.xpos[sim.base]
+    yaw = lambda R: np.arctan2(R[3], R[0])
+    a = yaw(sim.data.xmat[sim.base]) - yaw(sim.est.d.xmat[sim.est_ids.base])
+    R = np.array([[np.cos(a), -np.sin(a), 0], [np.sin(a), np.cos(a), 0], [0, 0, 1]])
+    world = lambda p: R @ (np.asarray(p) - pe) + pt
+    cl = sim.tele.climber
+    if cl is not None and cl.phase in ("search", "runup", "backup"):
+        for p in est.points:
+            mujoco.mjv_initGeom(scn.geoms[n], mujoco.mjtGeom.mjGEOM_SPHERE, np.full(3, 0.012), world(p), np.eye(3).ravel(),
+                                np.array([1.0, 0.85, 0.0, 1.0], dtype=np.float32))
+            n += 1
+    if est.best is not None:
+        nv, c = est.line()
+        c += est.p.edge_margin                             # draw the estimate itself, not the margin
+        t, z = np.array([-nv[1], nv[0]]), est.best[3] + est.best[2]
+        mid = nv * c + t * (t @ pe[:2])
+        ends = [world([*(mid + s * t), z]) for s in (-0.6, 0.6)]
+        g = scn.geoms[n]
+        mujoco.mjv_initGeom(g, mujoco.mjtGeom.mjGEOM_CAPSULE, np.zeros(3), np.zeros(3), np.eye(3).ravel(),
+                            np.array([0.0, 0.9, 0.2, 1.0] if est.ok else [0.9, 0.1, 0.1, 1.0], dtype=np.float32))
+        mujoco.mjv_connector(g, mujoco.mjtGeom.mjGEOM_CAPSULE, 0.01, ends[0], ends[1])
+        n += 1
+    scn.ngeom = n
+
+
 def run_wb(args, params):
     """Whole-body MPC for everything on the wheels (mpx/utils/tita_sim.py). See D-59."""
     import speed_envelope as plants
@@ -140,12 +169,19 @@ def run_wb(args, params):
         viewer.cam.trackbodyid, viewer.cam.distance = sim.base, 3.0
         print("Viewer open. Click it, then press 7 to stand up.", flush=True)
         t_next = time.perf_counter()
+        keys = sorted((float(t), k) for k, t in (i.split("@") for i in filter(None, args.script.split(","))))
         while viewer.is_running():
-            for _ in range(8):                     # 16 ms of simulation per frame
+            while keys and keys[0][0] <= data.time:
+                sim.key(keys.pop(0)[1])
+            cl = sim.tele.climber
+            slow = args.slow_jump if cl is not None and cl.phase == "jump" else 1.0
+            for _ in range(8 if slow == 1.0 else 2):                     # 16 ms of simulation per frame
                 sim.step()
             viewer.set_texts((None, None, "\n".join(TeleopCommand.KEYS_HELP), "\n".join(sim.tele.status())))
+            if sim.curb is not None:
+                _draw_tof(viewer, sim)
             viewer.sync()
-            t_next = max(t_next + 8 * model.opt.timestep, time.perf_counter() - 0.1)
+            t_next = max(t_next + (8 if slow == 1.0 else 2 * slow) * model.opt.timestep, time.perf_counter() - 0.1)
             time.sleep(max(0.0, t_next - time.perf_counter()))
 
 
@@ -161,8 +197,9 @@ def main():
     ap.add_argument("--param", nargs="+", default=[], metavar="KEY=VALUE",
                     help="TeleopParams overrides, e.g. jump_acc=6.0 height_rate=0.2")
     ap.add_argument("--headless", action="store_true")
-    ap.add_argument("--script", default="", help="headless key sequence, e.g. '7@0.5,PgDn@14,5@20'")
+    ap.add_argument("--script", default="", help="key sequence, headless or in the viewer, e.g. '7@0.5,PgDn@14,5@20'")
     ap.add_argument("--duration", type=float, default=20.0)
+    ap.add_argument("--slow_jump", type=float, default=1.0, help="viewer: slow the F10 jump down by this factor")
     ap.add_argument("--log", default=None, help="npz file of the headless trajectory")
     args = ap.parse_args()
 

@@ -18,6 +18,7 @@ import numpy as np
 import mpx.utils.sim as sim_utils
 import mpx.utils.tita_estimator as te
 import mpx.utils.tita_step as ts
+import mpx.utils.tita_tof as tof
 from mpx.utils.tita_safety import SafetyStop
 import mpx.utils.teleop as tp
 from mpx.utils.teleop import DDT, Teleop, TeleopCommand, TeleopParams, joint_pd
@@ -58,6 +59,11 @@ class TitaSim:
             self.est_ids = _ids(self.nominal, cfg)
             self.sensor_params = te.SensorParams(**getattr(cfg, "sensor_params", {}))
             self.estimator_params = te.EstimatorParams(**getattr(cfg, "estimator_params", {}))
+        self.terrain_source = getattr(cfg, "terrain_source", "map")               # D-97
+        if self.terrain_source not in ("map", "tof"):
+            raise ValueError(f"terrain_source must be 'map' or 'tof', not {self.terrain_source}")
+        if self.terrain_source == "tof" and self.sensing != "estimated":
+            raise ValueError("terrain_source='tof' needs sensing='estimated'")
 
     # ---- state ---------------------------------------------------------------------------------
     def reset(self, start="folded", qpos_offset=None):
@@ -86,6 +92,11 @@ class TitaSim:
         self.tele.wb = dict(N=self.wb.N, dt=self.cfg.dt_mpc, r=self.cfg.wheel_radius,
                             measure=self.measure, terrain=self.terrain, curb_params=self.curb_params,
                             jump_params=self.jump_params)
+        self.tof = self.curb = None
+        if self.terrain_source == "tof":
+            self.tof = tof.ToFSensors(m, tof.ToFParams(**getattr(self.cfg, "tof_params", {})), seed=self.seed)
+            self.curb = tof.CurbEstimator(self.tof, tof.CurbEstParams(**getattr(self.cfg, "curb_est_params", {})))
+            self.tele.wb["curb"] = self.curb
         self.k, self.theta, self.tau, self.last, self.state = 0, 0.0, np.zeros(m.nu), "pd", None
         self.latency, self.queue = 0, []          # physics steps between a torque and its application
         # Drive-level PD (MIT mode, D-87): the torque layer sends (u_ff, q_des, dq_des, kp, kd) and the drivers close
@@ -127,13 +138,20 @@ class TitaSim:
         query is moved from the estimator's frame to the world through the base pose (D-75)."""
         if self.sensing != "estimated":
             return self._ray(xy, z_from)
+        if self.curb is not None:                  # D-97: what the ToF sensors found, flat ground otherwise
+            return self.curb.terrain(xy) if self.curb.best is not None else float(np.mean(self.est.ground))
         pe, pt = self.est.d.xpos[self.est_ids.base], self.data.xpos[self.base]
         yaw = lambda R: np.arctan2(R[1, 0], R[0, 0])
         dyaw = yaw(self.data.xmat[self.base].reshape(3, 3)) - yaw(self.est.d.xmat[self.est_ids.base].reshape(3, 3))
         c, s = np.cos(dyaw), np.sin(dyaw)
         rel = np.asarray(xy[:2], dtype=float) - pe[:2]
+        ex, ez = getattr(self.cfg, "map_err", (0.0, 0.0))
+        if ex or ez:                               # a wrong map: edge farther by ex, rise higher by ez (D-97)
+            Re = self.est.d.xmat[self.est_ids.base].reshape(3, 3)
+            rel = rel - ex * np.array([Re[0, 0], Re[1, 0]]) / np.hypot(Re[0, 0], Re[1, 0])
         xy_w = pt[:2] + np.array([c * rel[0] - s * rel[1], s * rel[0] + c * rel[1]])
-        return self._ray(xy_w, pt[2] + 1.5) - pt[2] + pe[2]
+        z = self._ray(xy_w, pt[2] + 1.5)
+        return z + (ez if z > 0.03 else 0.0) - pt[2] + pe[2]
 
     def measure(self):
         """Meas of the planners (tita_step), from the controller's view."""
@@ -184,6 +202,8 @@ class TitaSim:
             self.est.update(self.sensors.read(d), stationary=self.last == "pd" and tele.mode in JOINT_MODES,
                             ground_hint=self.ground_hint,
                             planned_contact=None if self.ground_hint is None else self.swing)
+        if self.tof is not None:
+            self._update_curb()
         if self.pending is not None and self.k >= self.pending[0]:          # a plan whose solve has finished (D-74)
             _, k_solved, plan = self.pending
             self.state = plan.replace(t_plan=plan.t_plan + (self.k - k_solved) * self.model.opt.timestep)
@@ -223,6 +243,16 @@ class TitaSim:
             d.xfrc_applied[self.base] = self.push(d.time)
         mujoco.mj_step(self.model, d)
         self.k += 1
+
+    def _update_curb(self):
+        """ToF frames -> curb estimate, during the search and the run-up of F10 only (D-97)."""
+        d, b = self.est.d, self.est_ids.base
+        R = d.xmat[b].reshape(3, 3)
+        self.curb.pose(self.data.time, d.xpos[b], R)
+        frame = self.tof.step(self.data, self.base)
+        cl = self.tele.climber
+        if frame is not None and self.tele.mode == "jump_over" and cl is not None and cl.phase in ("search", "runup", "backup"):
+            self.curb.add(*frame, float(np.mean(self.est.ground)), float(np.arctan2(R[1, 0], R[0, 0])))
 
     def _safety_stop(self, R, dq):
         """Idle (joint damping) when the robot has tipped over or the legs run away, from the controller's view
