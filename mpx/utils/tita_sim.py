@@ -18,6 +18,7 @@ import numpy as np
 import mpx.utils.sim as sim_utils
 import mpx.utils.tita_estimator as te
 import mpx.utils.tita_step as ts
+from mpx.utils.tita_safety import SafetyStop
 import mpx.utils.teleop as tp
 from mpx.utils.teleop import DDT, Teleop, TeleopCommand, TeleopParams, joint_pd
 
@@ -95,7 +96,7 @@ class TitaSim:
         self.tau_lim = np.asarray(getattr(self.cfg, "wb_tau_max", np.inf), float)
         self.drv_delay = int(getattr(self.cfg, "drive_pd_delay_steps", 0))
         self.drv_hist = collections.deque(maxlen=self.drv_delay + 1)
-        self.n_fast = 0                           # consecutive steps with a leg joint too fast (D-94)
+        self.safety = SafetyStop(self.cfg)        # D-94, on by default since D-96
         self.push = None                          # optional function t -> force on the base (6,)
         self.pending = None                       # (physics step it takes effect, step it was solved, plan) D-74
         self.ground_hint = None                   # planned ground under each wheel during a maneuver (D-73)
@@ -226,20 +227,13 @@ class TitaSim:
     def _safety_stop(self, R, dq):
         """Idle (joint damping) when the robot has tipped over or the legs run away, from the controller's view
         (D-94). The DDT joint routines are left alone: they start and end folded on the ground."""
-        tilt_max, dq_max = getattr(self.cfg, "safety_tilt_deg", None), getattr(self.cfg, "safety_dq_leg", None)
         if self.tele.mode in JOINT_MODES:
-            self.n_fast = 0
+            self.safety.reset()
             return
-        fast = dq_max is not None and np.abs(dq[[0, 1, 2, 4, 5, 6]]).max() > dq_max
-        self.n_fast = self.n_fast + 1 if fast else 0
-        tilt = np.degrees(np.arccos(np.clip(R[2, 2], -1.0, 1.0)))
-        why = None
-        if tilt_max is not None and tilt > tilt_max:
-            why = f"tilt {tilt:.0f} deg"
-        elif self.n_fast >= int(getattr(self.cfg, "safety_dq_steps", 5)):
-            why = f"leg joint speed {np.abs(dq[[0, 1, 2, 4, 5, 6]]).max():.0f} rad/s"
+        why = self.safety.check(R, dq)
         if why is not None:
             self.tele.events.append((round(self.tele.t, 3), f"safety stop: {why}"))
+            print(f"  t={self.data.time:.2f}: safety stop, {why} -> idle", flush=True)
             self.tele.cmd.stop()
             self.tele.cmd.request = "idle"
 

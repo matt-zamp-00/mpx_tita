@@ -40,6 +40,7 @@ import mujoco
 import numpy as np
 
 import mpx.config.config_tita as config
+from mpx.utils.tita_safety import LEGS, SafetyStop
 import mpx.utils.mpc_wrapper_dfcip as mpc_wrapper_dfcip
 import mpx.utils.mpc_wrapper_tita_wb as mpc_wrapper_tita_wb
 import mpx.utils.sim as sim_utils
@@ -291,6 +292,8 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
     prof = np.zeros(4)
     mpc_ms, wbc_ms = [], []
     fell_at = None
+    # Safety stop (D-94, D-96): recorded, not applied, so the episode itself is the same with and without it.
+    safety, stop_at, stop_why, dq_leg_max = SafetyStop(config), None, "", 0.0
 
     for k in range(n_steps):
         t = k * dt
@@ -302,6 +305,12 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
 
         if estimated:
             est.update(sensors.read(data))
+        sq, sdq = (est.d.xmat[est_base], est.d.qvel[6:]) if estimated else (data.xmat[base_body_id], data.qvel[6:])
+        why = safety.check(sq.reshape(3, 3), sdq) if k > 0 else None
+        if why and stop_at is None:
+            stop_at, stop_why = t, why
+        dq_leg_max = max(dq_leg_max, float(np.abs(data.qvel[6:][LEGS]).max()))
+        if estimated:
             if plan_pending is not None and k >= plan_pending[0]:
                 mpc_state = plan_pending[2].replace(t_plan=plan_pending[2].t_plan + (k - plan_pending[1]) * dt)
                 plan_pending = None
@@ -404,6 +413,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
 
     metrics = dict(
         fell=fell_at is not None,
+        stop_t=stop_at if stop_at is not None else float("nan"), stop_why=stop_why, dq_leg_max=dq_leg_max,
         fall_time_s=fell_at,
         sim_time_s=float(t_arr[-1]) if t_arr.size else 0.0,
         rmse_v=rmse(e_v), rmse_v_steady=rmse(e_v[steady]),

@@ -166,6 +166,9 @@ def run_climb(wb, h, seed, disturb, hold, traces):
         if rec.rows and rec.rows[-1][4] > 57 or not np.all(np.isfinite(s.data.qpos)):
             res = "fell"
             break
+        if any(str(e[1]).startswith("safety stop") for e in s.tele.events):      # D-96: a stopped robot is a failure
+            res = "stopped"
+            break
         cl = getattr(s.tele, "climber", None)
         if t_step1 is None and cl is not None and getattr(cl, "phase", "") == "step1":
             t_step1 = t

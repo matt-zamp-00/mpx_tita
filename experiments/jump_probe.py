@@ -91,6 +91,9 @@ def run(wb, kind, h, length, seed, disturb, traces):
         if rec.rows and rec.rows[-1][4] > 57 or not np.all(np.isfinite(s.data.qpos)):
             res = "fell"
             break
+        if any(str(e[1]).startswith("safety stop") for e in s.tele.events):      # D-96: a stopped robot is a failure
+            res = "stopped"
+            break
         if mode == "jump_over" and cl is not None and cl.phase == "jump" and cl.planner.t0 is not None:
             m = s.true_measure()
             over = [(c[0] > EDGE - 0.0) and (kind == "curb" or c[0] < EDGE + length) for c in m.centres]

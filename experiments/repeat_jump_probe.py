@@ -30,7 +30,7 @@ def run(wb, vx, gap, seed, n_jumps, after, trace=None, plant="urdf"):
     mujoco.set_mjcb_passive(se.motor_speed_limit(se.WHEEL_SPEED[plant]))
     rng = np.random.default_rng(3000 + seed)
     s.reset("standing", qpos_offset=np.array([0.0, 0.0, rng.uniform(-0.2, 0.2)]))
-    rows, jumps, t_fall, t_walk, asked = [], [], None, None, 0
+    rows, jumps, t_fall, t_walk, asked, t_stop = [], [], None, None, 0, None
     prev = s.tele.mode
     t_start = 1.0 + abs(vx) / 1.0 + 1.0
     err = ""
@@ -75,13 +75,17 @@ def run(wb, vx, gap, seed, n_jumps, after, trace=None, plant="urdf"):
             t_fall = d.time
         if t_fall is not None and d.time > t_fall + after:
             break
+        if t_stop is None and any(str(e[1]).startswith("safety stop") for e in s.tele.events):      # D-96: a stopped robot is a failure
+            t_stop = d.time
+        if t_stop is not None and d.time > t_stop + after:
+            break
         if t_fall is None and asked >= n_jumps and mode == "walk" and t_walk is not None and d.time > t_walk + 3.0:
             break
     a = np.array(rows)
     c = {k: i for i, k in enumerate(COLS)}
     ok = a[:, 0] < (t_fall if t_fall is not None else np.inf)
     post = ~ok
-    r = dict(vx=vx, gap=gap, seed=seed, fell=t_fall is not None, jumps=asked, t_fall=t_fall if t_fall else np.nan,
+    r = dict(vx=vx, gap=gap, seed=seed, stopped=t_stop is not None, fell=t_fall is not None, jumps=asked, t_fall=t_fall if t_fall else np.nan,
              mode_fall=s.tele.MODES[int(a[post][0, 1])] if post.any() else "",
              tilt_before=a[ok][:, c["tilt"]].max() if ok.any() else np.nan,
              dq_leg_before=a[ok][:, c["dq_leg"]].max(), dq_leg_after=a[post][:, c["dq_leg"]].max() if post.any() else np.nan,

@@ -119,9 +119,12 @@ wb_terminal_constraint_eps = 0.005
 # which the values left from rolling destabilise the solver at the start of a jump.
 wb_term_gate_reset = True
 # Safety stop (D-94): go to idle (joint damping only) when the base tilt exceeds safety_tilt_deg, or a leg joint is
-# faster than safety_dq_leg for safety_dq_steps consecutive physics steps. None = off (the frozen base, D-92).
-safety_tilt_deg = None      # deg
-safety_dq_leg = None        # rad/s; DDT's URDF limits the leg joints to 15 rad/s
+# faster than safety_dq_leg for safety_dq_steps consecutive physics steps. On by default since D-96; None = off (the
+# bases of D-92 and D-95). It acts in TitaSim (viewer, maneuver probes); the driving benchmarks (baseline_eval.py) only
+# record when it would have acted.
+safety_tilt_deg = 45.0      # deg
+safety_dq_leg = 30.0        # rad/s; healthy climbs reach 28, healthy jumps 19, runaways mostly 40-130 (D-96). Note that
+                            # DDT's URDF limits the leg joints to 15 rad/s
 safety_dq_steps = 5
 # Terminal cost of the whole-body MPC (D-79): "heuristic" = stage state terms + capture point (D-33);
 # "lqr" = quasi-infinite-horizon cost 1/2 e' P e while rolling, P of the DARE of the model linearised at the steady
