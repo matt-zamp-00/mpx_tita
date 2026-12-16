@@ -35,10 +35,18 @@ def make_plant(name, scene="flat"):
     return model
 
 
-def motor_speed_limit(w_max):
-    """mjcb_passive callback: removes the driving wheel torque the motor cannot give at its speed."""
+LEG_SPEED = 15.0     # rad/s, leg joints in DDT's URDF (D-98)
+
+
+def motor_speed_limit(w_wheel, w_leg=LEG_SPEED):
+    """mjcb_passive callback: removes the driving torque the motors cannot give at their speed. Full torque up
+    to 80 % of the limit, none at the limit; braking torque is kept. w_leg = None: leg motors without limit
+    (as before D-98)."""
     def cb(model, data):
-        for a in (3, 7):
+        for a in range(8):
+            w_max = w_wheel if a in (3, 7) else w_leg
+            if w_max is None:
+                continue
             dof = model.jnt_dofadr[model.actuator_trnid[a, 0]]
             w = data.qvel[dof]
             lo, hi = model.actuator_forcerange[a]

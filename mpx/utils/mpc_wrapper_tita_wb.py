@@ -108,6 +108,7 @@ class WholeBodyMPCWrapper:
         # interior-point iterate stays stuck on a bound it starts on (D-59).
         lo = jr[:, 0] + margin
         lo[[2, 5]] -= float(getattr(cfg, "wb_knee_fold_slack", 0.2))
+        self.model.dq_soft = getattr(cfg, "wb_dq_soft", None)      # (rad/s, weight) or None: leg-joint speed penalty (D-98)
         # Capture-point stability constraint at the end of the horizon (D-78): None = terminal cost only.
         eps = getattr(cfg, "wb_terminal_constraint_eps", None)
         self.term = None if eps is None else (N, float(eps))

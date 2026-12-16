@@ -17,7 +17,7 @@ from mpx.utils.teleop import TeleopParams
 from mpx.utils.tita_sim import TitaSim
 
 LEGS, WHEELS = [0, 1, 2, 4, 5, 6], [3, 7]
-DQ_LEG_MAX = 15.0      # rad/s, leg joints in DDT's URDF (the simulated legs have no speed limit)
+DQ_LEG_MAX = 15.0      # rad/s, leg joints in DDT's URDF (D-98)
 COLS = ["t", "mode", "tilt", "pitch", "roll", "h", "v", "vz", "dq_leg", "dq_wheel", "tau_leg", "tau_wheel", "on",
         "h_est", "v_est", "pitch_rate", "cmd_vx", "base_z", "clear", "c_plan", "s_plan"]
 

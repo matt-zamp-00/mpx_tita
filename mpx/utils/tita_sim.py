@@ -19,7 +19,7 @@ import mpx.utils.sim as sim_utils
 import mpx.utils.tita_estimator as te
 import mpx.utils.tita_step as ts
 import mpx.utils.tita_tof as tof
-from mpx.utils.tita_safety import SafetyStop
+from mpx.utils.tita_safety import SafetyStop, leg_speed_guard
 import mpx.utils.teleop as tp
 from mpx.utils.teleop import DDT, Teleop, TeleopCommand, TeleopParams, joint_pd
 
@@ -227,6 +227,7 @@ class TitaSim:
             mpc_due = first or self.k % self.mpc_period == 0
             if mpc_due or self.k % cfg.wbc_period_steps == 0:
                 self._control(raw, out, first, mpc_due, pcom[2] - c_z)
+        self.tau = leg_speed_guard(cfg, self.tau, v.qvel[6:], self.tau_lim)
         self.queue.append(self.drv if (self.drive_pd and self.drv is not None) else np.array(self.tau))
         cmd = self.queue.pop(0) if len(self.queue) > self.latency else self.queue[0]
         # Joint state the drivers' PD sees: exact and current by default; drive_pd_delay_steps > 0 delays it (a

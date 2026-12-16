@@ -123,9 +123,16 @@ wb_term_gate_reset = True
 # bases of D-92 and D-95). It acts in TitaSim (viewer, maneuver probes); the driving benchmarks (baseline_eval.py) only
 # record when it would have acted.
 safety_tilt_deg = 45.0      # deg
-safety_dq_leg = 30.0        # rad/s; healthy climbs reach 28, healthy jumps 19, runaways mostly 40-130 (D-96). Note that
-                            # DDT's URDF limits the leg joints to 15 rad/s
+safety_dq_leg = 20.0        # rad/s; 30 in D-96, when climbs reached 28. With the limit below, healthy motion stays
+                            # under 18 for this long (D-98)
 safety_dq_steps = 5
+
+# Leg joints limited to the 15 rad/s of DDT's URDF (D-98). The simulated motors give no driving torque beyond it
+# (experiments/speed_envelope.py). The controller stays below with an MPC penalty on leg speeds above the first value
+# (rad/s, weight), zero below it, and a braking torque above the guard speed (rad/s, N m s/rad). None = off (bases up
+# to D-97).
+wb_dq_soft = (11.0, 100.0)
+leg_speed_guard = (12.0, 5.0)
 # Terminal cost of the whole-body MPC (D-79): "heuristic" = stage state terms + capture point (D-33);
 # "lqr" = quasi-infinite-horizon cost 1/2 e' P e while rolling, P of the DARE of the model linearised at the steady
 # state of height wb_terminal_lqr_h, with the stage cost's own weights, times wb_terminal_lqr_scale (tita_wb_lqr).

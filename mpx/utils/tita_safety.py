@@ -26,3 +26,15 @@ class SafetyStop:
 
     def reset(self):
         self.n_fast = 0
+
+
+def leg_speed_guard(cfg, tau, dq, tau_lim):
+    """Joint torques with a braking torque on every leg joint faster than the guard speed (D-98): in a swing the
+    leg's inertia carries the knee on after the motor has stopped pushing. cfg.leg_speed_guard = (speed in rad/s,
+    gain in N m s/rad), None = off. dq: joint speeds as the controller sees them."""
+    g = getattr(cfg, "leg_speed_guard", None)
+    if g is None:
+        return tau
+    tau, x = np.array(tau, dtype=float), np.asarray(dq)[LEGS]
+    tau[LEGS] -= g[1] * np.sign(x) * np.maximum(np.abs(x) - g[0], 0.0)
+    return np.clip(tau, -tau_lim, tau_lim)

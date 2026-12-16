@@ -340,7 +340,14 @@ def residual(model, N, q_nom, omega0, W, reference, x, u, t, lqr=None):
         e = wb_lqr.coords(x, wb_lqr.terminal_steady_state(lqr, x, ref))
         r_lqr = jnp.zeros_like(r_term).at[:wb_lqr.NE].set(lqr["L"] @ e)
         r_term = jnp.where(nominal > 0.5, r_lqr, r_term)
-    return jnp.where(t == N, r_term, r_stage)
+    r = jnp.where(t == N, r_term, r_stage)
+    soft = getattr(model, "dq_soft", None)
+    if soft is None:
+        return r
+    # Leg-joint speed above soft[0] (D-98): exactly zero below it, value and derivative, so that slow motion is
+    # planned as without it. A penalty and not 12 more inequality rows: those upset the solver (D-98).
+    over = jnp.maximum(jnp.abs(dqj[jnp.array(LEG_JOINTS)]) - soft[0], 0.0)
+    return jnp.concatenate([r, jnp.sqrt(soft[1]) * over])
 
 
 def cost(model, N, q_nom, omega0, W, reference, x, u, t, lqr=None):

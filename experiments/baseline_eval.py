@@ -40,7 +40,7 @@ import mujoco
 import numpy as np
 
 import mpx.config.config_tita as config
-from mpx.utils.tita_safety import LEGS, SafetyStop
+from mpx.utils.tita_safety import LEGS, SafetyStop, leg_speed_guard
 import mpx.utils.mpc_wrapper_dfcip as mpc_wrapper_dfcip
 import mpx.utils.mpc_wrapper_tita_wb as mpc_wrapper_tita_wb
 import mpx.utils.sim as sim_utils
@@ -368,7 +368,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
                     tita_state[6:9][None, :], tita_state[9:12][None, :],
                     tita_state[12:15][None, :], tita_state[15:18][None, :],
                 )
-                tau_np = np.asarray(tau[0])
+                tau_np = leg_speed_guard(config, np.asarray(tau[0]), v_ctrl[6:], tau_lim)     # D-98
                 pending.append((k + latency, tau_np))
             wbc_ms.append(1e3 * (time.perf_counter() - tic))
 
