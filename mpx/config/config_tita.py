@@ -129,7 +129,7 @@ safety_dq_steps = 5
 
 # Leg joints limited to the 15 rad/s of DDT's URDF (D-98). The simulated motors give no driving torque beyond it
 # (experiments/speed_envelope.py). The controller stays below with an MPC penalty on leg speeds above the first value
-# (rad/s, weight), zero below it, and a braking torque above the guard speed (rad/s, N m s/rad). None = off (bases up
+# (rad/s, weight), zero below it and while both wheels are on the ground (D-99), and a braking torque above the guard speed (rad/s, N m s/rad). None = off (bases up
 # to D-97).
 wb_dq_soft = (11.0, 100.0)
 leg_speed_guard = (12.0, 5.0)

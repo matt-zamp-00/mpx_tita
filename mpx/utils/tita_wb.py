@@ -344,9 +344,10 @@ def residual(model, N, q_nom, omega0, W, reference, x, u, t, lqr=None):
     soft = getattr(model, "dq_soft", None)
     if soft is None:
         return r
-    # Leg-joint speed above soft[0] (D-98): exactly zero below it, value and derivative, so that slow motion is
-    # planned as without it. A penalty and not 12 more inequality rows: those upset the solver (D-98).
-    over = jnp.maximum(jnp.abs(dqj[jnp.array(LEG_JOINTS)]) - soft[0], 0.0)
+    # Leg-joint speed above soft[0], only at stages with a wheel in the air (D-98, D-99): with both wheels on the
+    # ground the plan is the one without it (there it made the stand-up fail). A penalty and not 12 more inequality
+    # rows: those upset the solver (D-98).
+    over = (1.0 - both) * jnp.maximum(jnp.abs(dqj[jnp.array(LEG_JOINTS)]) - soft[0], 0.0)
     return jnp.concatenate([r, jnp.sqrt(soft[1]) * over])
 
 
