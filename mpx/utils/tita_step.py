@@ -70,6 +70,7 @@ class Step:
     v_fwd: float = 0.0             # forward CoM speed at lift-off and during the swing (m/s), see D-58
     com_end: tuple = None          # CoM xy at the end of the step (forward part used); None = new contact midpoint
     xy_window: tuple = None        # swing fractions of the horizontal motion; None = StepPlanner.xy_window (D-63)
+    z_window: tuple = (0.4, 0.6)   # swing fractions at which the wheel has reached its apex / starts down (D-100)
     hold_stance: bool = False      # from lift-off to the step's end, the stance wheel is held (w_hold) where it lifted off (D-66)
     stance_c: object = None        # stance wheel centre latched at lift-off (hold_stance)
     latch: dict = field(default_factory=dict)
@@ -196,12 +197,13 @@ class StepPlanner:
         # air at the scheduled touchdown (the rolling equality takes over from then on).
         p1 = np.array([land_xy[0], land_xy[1], land_z + self.r - self.touchdown_depth])
         z_top = max(p0[2], p1[2] + self.touchdown_depth) + st.apex
-        if s < 0.4:
-            z = p0[2] + (z_top - p0[2]) * smooth(s / 0.4)
-        elif s < 0.6:
+        up, down = st.z_window
+        if s < up:
+            z = p0[2] + (z_top - p0[2]) * smooth(s / up)
+        elif s < down:
             z = z_top
         else:
-            z = z_top + (p1[2] - z_top) * smooth((s - 0.6) / 0.4)
+            z = z_top + (p1[2] - z_top) * smooth((s - down) / (1.0 - down))
         a, b = st.xy_window or self.xy_window
         xy = p0[:2] + (p1[:2] - p0[:2]) * smooth((s - a) / (b - a))
         return np.array([xy[0], xy[1], z])

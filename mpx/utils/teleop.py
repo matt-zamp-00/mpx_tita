@@ -37,8 +37,8 @@ DDT = dict(
     stand_timer=2.0,         # s
     ff_torque_up=np.array([-20.0, 0.0, -25.0, 0.0, 20.0, 0.0, -25.0, 0.0]),
     kp=np.array([600.0, 80.0, 80.0, 5.0, 600.0, 80.0, 80.0, 5.0]),
-    kd_up=np.array([8.0, 8.0, 8.0, 0.5, 8.0, 8.0, 8.0, 0.5]),
-    kd_down=np.array([8.0, 8.0, 8.0, 0.2, 8.0, 8.0, 8.0, 0.2]),
+    kd_up=np.array([4.0, 4.0, 4.0, 0.5, 4.0, 4.0, 4.0, 0.5]),     # DDT: 8; with the simulated delay 8 vibrates at 80 Hz (D-100)
+    kd_down=np.array([4.0, 4.0, 4.0, 0.2, 4.0, 4.0, 4.0, 0.2]),   # DDT: 8, as above
 )
 WHEELS = np.array([3, 7])
 

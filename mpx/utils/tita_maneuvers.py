@@ -78,8 +78,11 @@ class CurbParams:
     look_ahead: float = 0.8        # m, how far ahead a curb is looked for
     min_h: float = 0.015           # m, smallest step treated as a curb
     xy_window: tuple = (0.4, 0.85) # swing fractions of the horizontal motion: lift first, then move (D-61)
-    xy_window2: tuple = (0.15, 0.8)  # level-up step: early forward motion, its reach is long (D-63)
+    xy_window2: tuple = (0.25, 0.85)  # level-up step: early forward motion, its reach is long (D-63)
     t_swing2: float = None         # level-up step: its own swing time; None = t_swing (D-63)
+    z_window: tuple = (0.4, 0.6)   # both steps: wheel up until, down from (swing fractions, D-100)
+    t_shift2: float = None         # level-up step: its own lean time; None = t_shift
+    t_shift: float = 0.6           # s, lean over the standing wheel before the lift-off
     hold2: bool = False            # level-up step: hold the stance wheel where it lifted off (D-66)
     split_hold: bool = False       # staggered stance: CoM over the stance wheel before the second lift-off (D-53, D-61)
 
@@ -136,6 +139,8 @@ class CurbClimber:
     def _add(self, t0, stance, land, **kw):
         sw = 1 - stance
         kw.setdefault("t_swing", self.p.t_swing)
+        kw.setdefault("z_window", tuple(self.p.z_window))
+        kw.setdefault("t_shift", self.p.t_shift)
         kw.setdefault("shift_y", self.p.shift_y)
         st = Step(t0, stance, apex=self.p.apex, land_z=self.ground0 + self.h,
                   land_xy=tuple(self.edge[sw] + land * self.fwd), **kw)
@@ -144,7 +149,7 @@ class CurbClimber:
     def level_up(self, t):
         mid = 0.5 * (self.edge[0] + self.edge[1])
         self._add(t + 0.05, 0, self.p.land2, v_fwd=self.p.v2, com_end=tuple(mid + self.p.end2 * self.fwd),
-                  xy_window=self.p.xy_window2, t_swing=self.p.t_swing2 or self.p.t_swing,
+                  xy_window=self.p.xy_window2, t_swing=self.p.t_swing2 or self.p.t_swing, t_shift=self.p.t_shift2 or self.p.t_shift,
                   shift_y=self.p.shift_y if self.p.shift_y2 is None else self.p.shift_y2, hold_stance=self.p.hold2)
         self.phase = "step2"
 
@@ -169,7 +174,8 @@ class JumpParams:
     tuck: float = 0.22             # m, CoM height above the wheel bottoms with the legs pulled up in flight
     t_tuck: float = 0.10           # s, time to pull the legs up after take-off
     t_ext: float = 0.08            # s, time to extend them again before touchdown
-    z_land: float = 0.30           # m, CoM height above the landing ground at touchdown
+    z_land: float = 0.32           # m, CoM height above the landing ground at touchdown (0.30: the knees hit their stop, D-100)
+    z_land_low: float = 0.30       # m, the same when z_land leaves too little height (17 cm curb, 10 cm block)
     z_end: float = 0.34            # m, CoM height above the landing ground at the end of the landing
     t_land: float = 0.35           # s, landing (touchdown -> z_end)
     margin: float = 0.03           # m, vertical clearance of the wheel bottoms over the top
@@ -177,7 +183,7 @@ class JumpParams:
     land_past: float = 0.08        # m, wheel contacts at least this far past the edge at touchdown (curb)
     v_min: float = 0.8             # m/s, slowest run-up; faster when the geometry needs it
     v_max: float = 1.6             # m/s; 19 cm needs 2.0 m/s and fell short in all 4 tries (D-67)
-    min_top: float = 0.06          # m, lower rises are left to stepping (F8/F9): at 5 cm the jump pitched 37-57 deg
+    min_top: float = 0.045         # m, lower rises are not jumped (3 cm: 1 of 12 stopped); 5 cm works with the softer landing (D-100)
     look_ahead: float = 2.5        # m, how far ahead the obstacle is looked for
     min_h: float = 0.015           # m, smallest rise treated as an obstacle
     stop_decel: float = 2.0        # m/s^2, speed command ramp down after the landing
@@ -413,8 +419,9 @@ class JumpClimber:
         if pr["length"] is not None:
             pr["length"] *= abs(float(np.dot(self.fwd, pr["fwd"])))
         # The gentlest thrust whose run-up is not faster than v_pref; deeper crouches only when needed (D-67).
-        for acc, crouch in self.p.thrusts:
-            q = replace(self.p, acc=acc, crouch=crouch)
+        # Softer landing (longer legs) first, the lower one only when no thrust makes it fit (D-100).
+        for z_land, (acc, crouch) in [(z, th) for z in (self.p.z_land, self.p.z_land_low) for th in self.p.thrusts]:
+            q = replace(self.p, acc=acc, crouch=crouch, z_land=z_land)
             self.planner = JumpOverPlanner(self.N, self.dt, self.r, q, pr["top"], pr["after"], pr["length"])
             if self.planner.ok and self.planner.vx <= self.p.v_pref:
                 break

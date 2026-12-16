@@ -131,8 +131,10 @@ safety_dq_steps = 5
 # (experiments/speed_envelope.py). The controller stays below with an MPC penalty on leg speeds above the first value
 # (rad/s, weight), zero below it and while both wheels are on the ground (D-99), and a braking torque above the guard speed (rad/s, N m s/rad). None = off (bases up
 # to D-97).
-wb_dq_soft = (11.0, 100.0)
+wb_dq_soft = (9.0, 100.0)
 leg_speed_guard = (12.0, 5.0)
+# Wheels in the air (limit 50 rad/s): driving torque fades out between the first two speeds, braking above (D-100).
+air_wheel_speed = (25.0, 40.0, 1.0)
 # Terminal cost of the whole-body MPC (D-79): "heuristic" = stage state terms + capture point (D-33);
 # "lqr" = quasi-infinite-horizon cost 1/2 e' P e while rolling, P of the DARE of the model linearised at the steady
 # state of height wb_terminal_lqr_h, with the stage cost's own weights, times wb_terminal_lqr_scale (tita_wb_lqr).

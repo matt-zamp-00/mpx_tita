@@ -19,7 +19,7 @@ import mpx.utils.sim as sim_utils
 import mpx.utils.tita_estimator as te
 import mpx.utils.tita_step as ts
 import mpx.utils.tita_tof as tof
-from mpx.utils.tita_safety import SafetyStop, leg_speed_guard
+from mpx.utils.tita_safety import LEGS, SafetyStop, air_wheel_guard, leg_speed_guard
 import mpx.utils.teleop as tp
 from mpx.utils.teleop import DDT, Teleop, TeleopCommand, TeleopParams, joint_pd
 
@@ -69,6 +69,7 @@ class TitaSim:
     def reset(self, start="folded", qpos_offset=None):
         m = self.model
         self.data = d = mujoco.MjData(m)
+        self.dq_peak = {}
         if start == "folded":
             d.qpos[:7] = [0.0, 0.0, 0.25, 1.0, 0.0, 0.0, 0.0]
             d.qpos[7:] = DDT["up_fold_jpos"]
@@ -227,6 +228,8 @@ class TitaSim:
             mpc_due = first or self.k % self.mpc_period == 0
             if mpc_due or self.k % cfg.wbc_period_steps == 0:
                 self._control(raw, out, first, mpc_due, pcom[2] - c_z)
+        if kind != "pd":
+            self.tau = air_wheel_guard(cfg, self.tau, v.qvel[6:], self.swing)
         self.tau = leg_speed_guard(cfg, self.tau, v.qvel[6:], self.tau_lim)
         self.queue.append(self.drv if (self.drive_pd and self.drv is not None) else np.array(self.tau))
         cmd = self.queue.pop(0) if len(self.queue) > self.latency else self.queue[0]
@@ -244,6 +247,11 @@ class TitaSim:
             d.xfrc_applied[self.base] = self.push(d.time)
         mujoco.mj_step(self.model, d)
         self.k += 1
+        # True joint speeds against the factory limits, per mode: peak leg, peak wheel (rad/s), ms above (D-100)
+        w = np.abs(d.qvel[6:])
+        leg, wheel, pk = w[LEGS].max(), max(w[3], w[7]), self.dq_peak.setdefault(tele.mode, [0.0, 0.0, 0.0, 0.0])
+        ms = 1e3 * self.model.opt.timestep
+        pk[:] = max(pk[0], leg), max(pk[1], wheel), pk[2] + ms * (leg > 15.0), pk[3] + ms * (wheel > 50.0)
 
     def _update_curb(self):
         """ToF frames -> curb estimate, during the search and the run-up of F10 only (D-97)."""

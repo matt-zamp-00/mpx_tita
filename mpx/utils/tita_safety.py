@@ -28,6 +28,23 @@ class SafetyStop:
         self.n_fast = 0
 
 
+def air_wheel_guard(cfg, tau, dq, contact):
+    """Keeps a wheel planned in the air below the factory limit of 50 rad/s (D-100). The MPC spins it up as a reaction
+    wheel, and a swinging knee adds to its speed (a joint speed is relative to the shin). cfg.air_wheel_speed =
+    (v1, v2, k): the driving torque fades out from v1 to v2 (rad/s), above v2 the wheel is braked with k (N m s/rad)
+    times the excess. None = off. contact: planned contact of the two wheels."""
+    g = getattr(cfg, "air_wheel_speed", None)
+    if g is None or contact is None or min(contact) > 0.5:
+        return tau
+    tau = np.array(tau, dtype=float)
+    for j, c in zip((3, 7), contact):
+        if c < 0.5 and tau[j] * dq[j] > 0.0:
+            tau[j] *= np.clip((g[1] - abs(dq[j])) / (g[1] - g[0]), 0.0, 1.0)
+        if c < 0.5 and abs(dq[j]) > g[1]:
+            tau[j] = -np.sign(dq[j]) * g[2] * (abs(dq[j]) - g[1])
+    return tau
+
+
 def leg_speed_guard(cfg, tau, dq, tau_lim):
     """Joint torques with a braking torque on every leg joint faster than the guard speed (D-98): in a swing the
     leg's inertia carries the knee on after the motor has stopped pushing. cfg.leg_speed_guard = (speed in rad/s,
