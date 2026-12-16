@@ -46,6 +46,7 @@ class TitaSim:
         self.base_weights, self.base_kp = dict(wb.base_weights), list(wb.base_kp)
         self.step_weights = {}                    # MPC weights replaced during a step sequence (D-61)
         self.curb_params = None                   # tita_maneuvers.CurbParams for F8 / F9 (None = defaults)
+        self.stepping = False                     # a step sequence or a climb is running (D-102)
         self.free_wheels_air = False              # zero wheel torque while both wheels are planned in the air (D-68)
         self.jump_params = None                   # tita_maneuvers.JumpParams for F10 (None = defaults, D-67)
         # Sensing and delays (D-70 ... D-74).
@@ -229,7 +230,7 @@ class TitaSim:
             if mpc_due or self.k % cfg.wbc_period_steps == 0:
                 self._control(raw, out, first, mpc_due, pcom[2] - c_z)
         if kind != "pd":
-            self.tau = air_wheel_guard(cfg, self.tau, v.qvel[6:], self.swing)
+            self.tau = air_wheel_guard(cfg, self.tau, v.qvel[6:], self.swing, self.stepping)
         self.tau = leg_speed_guard(cfg, self.tau, v.qvel[6:], self.tau_lim)
         self.queue.append(self.drv if (self.drive_pd and self.drv is not None) else np.array(self.tau))
         cmd = self.queue.pop(0) if len(self.queue) > self.latency else self.queue[0]
@@ -295,7 +296,7 @@ class TitaSim:
             self.state, self.pending = wb.reset(), None
         if mpc_due:
             cmd = out["cmd"].copy()
-            self.swing, sched = None, None
+            self.swing, sched, self.stepping = None, None, False
             ground = np.array([[state[8], state[11]]])
             cfg.W_wb.clear()
             cfg.W_wb.update(self.base_weights)
@@ -304,16 +305,21 @@ class TitaSim:
                 meas = self.measure()
                 sched, ground = planner.schedule(self.tele.t, meas), meas.ground[None]
                 self.swing = sched["c"][0]
+                self.stepping = "rising" in sched           # a StepPlanner, not a jump (D-102)
                 self.ground_hint = np.asarray(sched["zg"][0], dtype=float)     # contact detection (D-73)
+                if getattr(cfg, "step_touchdown_gate", False) and "rising" in sched:   # on its way up the wheel passes
+                    self.ground_hint = np.where(sched["rising"], np.inf, self.ground_hint)   # the curb's height (D-102)
                 if sched["theta"] is not None:
                     cfg.W_wb["w_theta"] = 1e3              # heading held during a step sequence (D-42)
                 cfg.W_wb.update(sched.get("weights") or {})   # weights of the maneuver itself (D-68)
                 cfg.W_wb.update(self.step_weights)
             elif out["phase"] != "W_standup":
                 # Rolled base and knee governor: see D-57.
+                if out.get("heading") is not None:
+                    cfg.W_wb["w_theta"] = 1e3              # after a climb, until the next driving command (D-102)
                 cmd[3] = min(cmd[3], com_h + 0.08 * (KNEE_KEEP - max(v.qpos[9], v.qpos[13])))
             plan, _ = wb.run(self.state, x0[None], jnp.asarray(cmd)[None], qpos=q, qvel=qv,
-                             ground=jnp.asarray(ground), base_rp=out["base_rp"], schedule=sched)
+                             ground=jnp.asarray(ground), base_rp=out["base_rp"], schedule=sched, heading=out.get("heading"))
             delay = 0 if first else self.solve_delay_steps()     # first solve: the simulation waits (D-57)
             if delay == 0:
                 self.state = plan

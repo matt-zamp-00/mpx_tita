@@ -74,7 +74,8 @@ N_REF_BASE = 8
 #   rolled base or of wheels at different heights (leg_targets in mpc_wrapper_tita_wb, D-58)
 #   [25] omega0 = sqrt(g / h) of the terminal capture point, h = reference CoM height above the support
 #   point at that stage (D-69; it was the constant sqrt(g / 0.4))
-N_REF = 26
+#   [26] 1 = the wheels side by side (no fore-aft offset), after both have landed on a curb (D-102)
+N_REF = 27
 FORCE_SCALE = 1e-2     # swing equality f_i * FORCE_SCALE = 0: N -> the m/s scale of the rolling rows
 
 
@@ -341,6 +342,18 @@ def residual(model, N, q_nom, omega0, W, reference, x, u, t, lqr=None):
         r_lqr = jnp.zeros_like(r_term).at[:wb_lqr.NE].set(lqr["L"] @ e)
         r_term = jnp.where(nominal > 0.5, r_lqr, r_term)
     r = jnp.where(t == N, r_term, r_stage)
+    air = getattr(model, "air_wheel_tau", None)
+    if air is not None:
+        # Wheel torque while that wheel alone is in the air (D-102): w_tau is too small to keep the plan from using
+        # the lifted wheel as a reaction wheel, and its kick at lift-off pitches the base. Jumps are not affected.
+        gate = jnp.array([(1.0 - c[0]) * c[1], (1.0 - c[1]) * c[0]])
+        r = jnp.concatenate([r, jnp.sqrt(jnp.asarray(air)) * gate * u[jnp.array(WHEEL_JOINTS)]])
+    stag = getattr(model, "stagger", None)
+    if stag is not None:
+        # Fore-aft offset between the wheels (D-102): the posture terms are off during a step sequence, and after the
+        # level-up the wheels rolled apart, one back over the edge.
+        f = R[:2, 0] / jnp.sqrt(jnp.dot(R[:2, 0], R[:2, 0]) + 1e-12)
+        r = jnp.concatenate([r, jnp.sqrt(stag) * both * ref[26] * jnp.array([jnp.dot(centres[0][:2] - centres[1][:2], f)])])
     soft = getattr(model, "dq_soft", None)
     if soft is None:
         return r

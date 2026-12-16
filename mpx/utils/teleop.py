@@ -237,6 +237,7 @@ class Teleop:
         self.wb = None            # dict(N, dt, r, measure(), terrain(xy))
         self.planner = None       # contact schedule of the running maneuver
         self.climber = None
+        self.heading = None            # rad, heading held after a climb (D-102)
         self.events = []          # (time, text) log of mode changes
         self.t = 0.0
 
@@ -341,7 +342,12 @@ class Teleop:
 
         if m == "walk":
             self.h_ref = rate_limit(self.h_ref, c.height, p.height_rate, self.dt)
-            return self._mpc(c.vx, c.wz, self.h_ref)
+            if c.vx or c.wz:
+                self.heading = None
+            kind, out = self._mpc(c.vx, c.wz, self.h_ref)
+            out["heading"] = self.heading        # held on top of a curb until the next driving command (D-102)
+            return kind, out
+        self.heading = None
 
         if m == "transform_down":
             if self.q_start is None:
@@ -464,6 +470,7 @@ class Teleop:
                     self.planner = self.climber = None
                     self._enter("walk")
             elif cl.phase == "done":
+                self.heading = cl.planner.heading if cl.p.hold_heading else None
                 self.planner = self.climber = None
                 self._enter("walk")
             return self._mpc(vx, wz, self.h_ref)

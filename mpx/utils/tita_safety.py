@@ -28,12 +28,17 @@ class SafetyStop:
         self.n_fast = 0
 
 
-def air_wheel_guard(cfg, tau, dq, contact):
+def air_wheel_guard(cfg, tau, dq, contact, stepping=False):
     """Keeps a wheel planned in the air below the factory limit of 50 rad/s (D-100). The MPC spins it up as a reaction
     wheel, and a swinging knee adds to its speed (a joint speed is relative to the shin). cfg.air_wheel_speed =
     (v1, v2, k): the driving torque fades out from v1 to v2 (rad/s), above v2 the wheel is braked with k (N m s/rad)
     times the excess. None = off. contact: planned contact of the two wheels."""
     g = getattr(cfg, "air_wheel_speed", None)
+    gs = getattr(cfg, "air_wheel_speed_step", None)
+    if g is not None and gs is not None and stepping:
+        # Step sequence or climb (D-102): both wheels, whatever the contact. A wheel that lands a few ms after its planned
+        # touchdown lost the guard while still in the air (50.1-50.8 rad/s); rolling stays far below gs[0] here.
+        g, contact = gs, (0.0, 0.0)
     if g is None or contact is None or min(contact) > 0.5:
         return tau
     tau = np.array(tau, dtype=float)

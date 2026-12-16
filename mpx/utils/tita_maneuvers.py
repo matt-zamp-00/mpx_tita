@@ -71,10 +71,11 @@ class CurbParams:
     v1: float = 0.0                # m/s, forward CoM speed during the first step
     shift_y: float = 0.08          # m, lateral sway towards the standing wheel (first step)
     shift_y2: float = 0.06         # m, level-up step: a smaller sway; 0.08 tipped it over at lift-off (D-63). None = shift_y
-    v2: float = 0.42               # m/s, forward CoM speed while the rear wheel lifts
+    v2: float = 0.30               # m/s, forward CoM speed while the rear wheel lifts
     end2: float = 0.20             # m past the edge, CoM at the end
     apex: float = 0.05
-    t_swing: float = 0.2
+    t_swing: float = 0.3           # s (0.2 until D-102)
+    ki_stop: float = 0.8           # 1/s^2, integral gain of the approach
     look_ahead: float = 0.8        # m, how far ahead a curb is looked for
     min_h: float = 0.015           # m, smallest step treated as a curb
     xy_window: tuple = (0.4, 0.85) # swing fractions of the horizontal motion: lift first, then move (D-61)
@@ -83,7 +84,20 @@ class CurbParams:
     z_window: tuple = (0.4, 0.6)   # both steps: wheel up until, down from (swing fractions, D-100)
     t_shift2: float = None         # level-up step: its own lean time; None = t_shift
     t_shift: float = 0.6           # s, lean over the standing wheel before the lift-off
+    track0: float = 0.42           # m, wheel distance after a first small step on the ground, right wheel inwards; None = no such step (D-102)
+    track1: float = 0.38           # m, wheel distance after the first wheel is up; None = wheel lands straight ahead
+    track2: float = 0.55           # m, wheel distance after the level-up; None = straight ahead
+    replan: bool = True           # see tita_step.Step (D-102)
+    rear_gap: float = 0.11         # m, rear wheel contact to curb face before the level-up, the robot rolls up to it; None = stays put
+    z_lift: float = 0.40           # m, level-up: CoM height above the ground before the rear wheel lifts
+    t_settle0: float = 0.6         # s, pause after that step: the robot rolls back to the stop distance
+    hold_heading: bool = True     # after the climb: heading held until the next driving command
+    xy_auto: bool = True          # both steps: forward motion starts earlier on a low curb, which the wheel clears sooner
+    t_swing0: float = 0.2          # s, apex0 m, shift_y0 m: swing, clearance and sway of the step on the ground
+    apex0: float = 0.03
+    shift_y0: float = 0.08
     hold2: bool = False            # level-up step: hold the stance wheel where it lifted off (D-66)
+    weights: tuple = (("w_swing", 3e4),)   # MPC weights during the climb (1e5 otherwise), D-102
     split_hold: bool = False       # staggered stance: CoM over the stance wheel before the second lift-off (D-53, D-61)
 
 
@@ -93,7 +107,7 @@ def edge_ahead(terrain, meas, p):
     fwd = np.array([np.cos(meas.yaw), np.sin(meas.yaw)])
     d, h = [], []
     for i in range(2):
-        s = np.arange(0.0, p.look_ahead, 0.02)
+        s = np.arange(0.0, p.look_ahead, 0.002)       # 0.02 until D-102: the skew came in steps of 0.035 rad, above its 0.03 limit
         z = np.array([terrain(meas.contacts[i, :2] + x * fwd) for x in s]) - meas.ground[i]
         up = np.nonzero(z > p.min_h)[0]
         if len(up) == 0 or up[0] == 0:
@@ -116,7 +130,8 @@ class CurbClimber:
         self.planner.pause_hold = self.planner.open_end = True
         self.planner.xy_window = tuple(self.p.xy_window)
         self.planner.split_hold = bool(self.p.split_hold)
-        self.phase, self.t_ok = "approach", 0.0
+        self.planner.weights = dict(self.p.weights)
+        self.phase, self.t_ok, self.v_int = "approach", 0.0, 0.0
 
     def approach(self, t, meas, terrain, speed, com_h):
         """(vx, wz) bringing the robot square to the curb at p.stop; plans the first step when there."""
@@ -132,9 +147,22 @@ class CurbClimber:
         if self.t_ok > 0.3:
             self.fwd, self.h = np.array([np.cos(meas.yaw), np.sin(meas.yaw)]), h
             self.edge = [meas.contacts[i, :2] + d * self.fwd for i, d in enumerate((dl, dr))]
-            self._add(t + 0.05, 1, self.p.land1, v_fwd=self.p.v1)
-            self.phase = "step1"
-        return float(np.clip(1.2 * err, -0.2, 0.3)), float(np.clip(-1.5 * skew, -0.4, 0.4))
+            if self.p.track0 is None:
+                self._step1(t)
+            else:                          # wheels closer together first: a slower fall sideways in the climb (D-102)
+                self.planner.steps.append(Step(t + 0.05, 0, track=self.p.track0, t_swing=self.p.t_swing0, apex=self.p.apex0,
+                                               shift_y=self.p.shift_y0, t_shift=self.p.t_shift, land_z=self.ground0,
+                                               replan=self.p.replan))
+                self.phase = "narrow"
+        # Integral part near the stop point (D-102): a bias of the estimated speed left a constant error of 2 cm, outside
+        # the 1.5 cm above, and the climb never started.
+        if abs(err) < 0.04:
+            self.v_int = float(np.clip(self.v_int + 0.02 * self.p.ki_stop * err, -0.05, 0.05))
+        return float(np.clip(1.2 * err + self.v_int, -0.2, 0.3)), float(np.clip(-1.5 * skew, -0.4, 0.4))
+
+    def _step1(self, t):
+        self._add(t + 0.05, 1, self.p.land1, v_fwd=self.p.v1, track=self.p.track1)
+        self.phase = "step1"
 
     def _add(self, t0, stance, land, **kw):
         sw = 1 - stance
@@ -142,6 +170,10 @@ class CurbClimber:
         kw.setdefault("z_window", tuple(self.p.z_window))
         kw.setdefault("t_shift", self.p.t_shift)
         kw.setdefault("shift_y", self.p.shift_y)
+        kw.update(replan=self.p.replan)
+        if self.p.xy_auto:
+            a = float(np.clip(0.15 + 2.5 * (self.h - 0.05), 0.15, 0.25))
+            kw["xy_window"] = (a, a + 0.55)
         st = Step(t0, stance, apex=self.p.apex, land_z=self.ground0 + self.h,
                   land_xy=tuple(self.edge[sw] + land * self.fwd), **kw)
         self.planner.steps.append(st)
@@ -150,14 +182,23 @@ class CurbClimber:
         mid = 0.5 * (self.edge[0] + self.edge[1])
         self._add(t + 0.05, 0, self.p.land2, v_fwd=self.p.v2, com_end=tuple(mid + self.p.end2 * self.fwd),
                   xy_window=self.p.xy_window2, t_swing=self.p.t_swing2 or self.p.t_swing, t_shift=self.p.t_shift2 or self.p.t_shift,
-                  shift_y=self.p.shift_y if self.p.shift_y2 is None else self.p.shift_y2, hold_stance=self.p.hold2)
+                  shift_y=self.p.shift_y if self.p.shift_y2 is None else self.p.shift_y2, hold_stance=self.p.hold2, track=self.p.track2, z_lift=self.p.z_lift, level=True)
         self.phase = "step2"
+        self.planner.creep = None
 
     def update(self, t):
         last = self.planner.steps[-1] if self.planner.steps else None
         if last is not None and t >= last.t1:
-            if self.phase == "step1":
+            if self.phase == "narrow":         # roll back to the stop distance, then lift the first wheel (D-102)
+                if self.planner.creep is None:
+                    self.planner.creep, self.t_creep = (0, self.edge[0] - self.p.stop * self.fwd), t
+                if t >= self.t_creep + self.p.t_settle0:
+                    self.planner.creep = None
+                    self._step1(t)
+            elif self.phase == "step1":
                 self.phase = "half"
+                if self.p.rear_gap is not None:
+                    self.planner.creep = (1, self.edge[1] - self.p.rear_gap * self.fwd)
             elif self.phase == "step2":
                 self.planner.open_end = False
                 if t >= last.t1 + self.planner.settle:

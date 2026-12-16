@@ -135,6 +135,13 @@ wb_dq_soft = (9.0, 100.0)
 leg_speed_guard = (12.0, 5.0)
 # Wheels in the air (limit 50 rad/s): driving torque fades out between the first two speeds, braking above (D-100).
 air_wheel_speed = (25.0, 40.0, 1.0)
+# One wheel in the air, the other on the ground (stepping, climbing), D-102. Jumps keep the values above.
+air_wheel_speed_step = (20.0, 35.0, 1.5)
+wb_air_wheel_tau = (3.0, 0.03)     # MPC weight on the torque of the lifted (left, right) wheel: the limits above cut that
+                                   # torque, so the plan must not count on it. In the climb the left wheel is lifted in
+                                   # step 1, the right one in the step on the ground and in step 2. None = off
+wb_stagger = 3e3                  # MPC weight on the fore-aft offset between the wheels after a climb; None = off (D-102)
+step_touchdown_gate = True         # no touchdown accepted from a wheel on its way up (D-102)
 # Terminal cost of the whole-body MPC (D-79): "heuristic" = stage state terms + capture point (D-33);
 # "lqr" = quasi-infinite-horizon cost 1/2 e' P e while rolling, P of the DARE of the model linearised at the steady
 # state of height wb_terminal_lqr_h, with the stage cost's own weights, times wb_terminal_lqr_scale (tita_wb_lqr).

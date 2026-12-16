@@ -108,6 +108,8 @@ class WholeBodyMPCWrapper:
         # interior-point iterate stays stuck on a bound it starts on (D-59).
         lo = jr[:, 0] + margin
         lo[[2, 5]] -= float(getattr(cfg, "wb_knee_fold_slack", 0.2))
+        self.model.stagger = getattr(cfg, "wb_stagger", None)      # weight or None (D-102)
+        self.model.air_wheel_tau = getattr(cfg, "wb_air_wheel_tau", None)   # weight or None (D-102)
         self.model.dq_soft = getattr(cfg, "wb_dq_soft", None)      # (rad/s, weight) or None: leg-joint speed penalty (D-98)
         # Capture-point stability constraint at the end of the horizon (D-78): None = terminal cost only.
         eps = getattr(cfg, "wb_terminal_constraint_eps", None)
@@ -255,7 +257,7 @@ class WholeBodyMPCWrapper:
             pick(sched["g_vz"], sched["com_vz"], x_ref[..., 5])[..., None],
             pick(sched["g_theta"], sched["theta"], x_ref[..., 10])[..., None], x_ref[..., 12:13], tilt,
             sched["ref"], self.leg_targets(cmd, base_rp, sched["zg"]),
-            self.omega0_reference(com_z, sched)[..., None]], axis=-1)
+            self.omega0_reference(com_z, sched)[..., None], sched["level"][..., None]], axis=-1)
         return ref, rates
 
     def omega0_reference(self, com_z, sched):
@@ -283,7 +285,7 @@ class WholeBodyMPCWrapper:
         w0 = jnp.where(w0 > 0.0, w0, jnp.sqrt(self.config.grav / 0.4))
         return jnp.concatenate([gate[:, None], a_tail, w0[:, None]], axis=-1)
 
-    def schedule_arrays(self, ground, schedule=None):
+    def schedule_arrays(self, ground, schedule=None, heading=None):
         """Contact schedule (D-40) as arrays of fixed size, so that rolling and stepping use the same
         compiled solve. schedule: None (both wheels in contact at every stage) or the dict of
         tita_step.StepPlanner.schedule. g_*: 1 = the schedule overrides that reference."""
@@ -295,6 +297,8 @@ class WholeBodyMPCWrapper:
             extra = np.zeros((n, N1, 12))
             out = dict(com_z=np.zeros((n, N1)), com_v=np.zeros((n, N1, 2)), theta=np.zeros((n, N1)),
                        g_z=0.0, g_v=0.0, g_theta=0.0, freeze=0.0, com_vz=np.zeros((n, N1)), g_vz=0.0)
+            if heading is not None:            # rolling with the heading held (D-102)
+                out.update(theta=np.full((n, N1), heading), g_theta=1.0)
         else:
             c, zg = one("c"), one("zg")
             mode = float(schedule.get("step_mode", 0.0))
@@ -311,13 +315,15 @@ class WholeBodyMPCWrapper:
                        freeze=float(stepping and bool(getattr(self.config, "wb_step_freeze_dist", True))))
         # Terminal stability constraint (D-78) only while rolling: no schedule means both wheels on the
         # ground at every stage, the cart-pendulum the condition is derived for.
+        has_level = schedule is not None and schedule.get("level") is not None
+        out["level"] = one("level") if has_level else np.zeros((n, N1))                        # D-102
         out["term_gate"] = np.full((n,), 1.0 if schedule is None else 0.0)
         out.update(zg=zg, ref=np.concatenate([c, extra], axis=-1),
                    param=np.concatenate([c[..., 0], c[..., 1], zg[..., 0], zg[..., 1]], axis=-1))
         return {k: jnp.asarray(v, dtype=jnp.float64) for k, v in out.items()}
 
     def run(self, state: WBState, x0, cmd, qpos=None, qvel=None, ground=None, phase="W", base_rp=None,
-            schedule=None):
+            schedule=None, heading=None):
         """One MPC solve. x0: reduced state (n, 13) from process_state; qpos, qvel: (n, 15), (n, 14)
         measured; ground: (n, 2) ground height under the left / right wheel (contact points); base_rp:
         commanded roll and pitch; schedule: contact schedule of a step (tita_step), None = rolling."""
@@ -326,7 +332,7 @@ class WholeBodyMPCWrapper:
         n = x_full.shape[0]
         ground = jnp.zeros((n, 2)) if ground is None else jnp.asarray(ground)
         base_rp = jnp.zeros((n, 2)) if base_rp is None else jnp.atleast_2d(jnp.asarray(base_rp))
-        sched = self.schedule_arrays(ground, schedule)
+        sched = self.schedule_arrays(ground, schedule, heading)
         W = self.weight_vector()[None]
         cold = int(state.n_solves[0]) == 0
         args = (state, x0, jnp.asarray(cmd), x_full, ground, base_rp, sched, W, self._observer_gains())

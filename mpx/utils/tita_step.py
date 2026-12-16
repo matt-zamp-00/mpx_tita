@@ -66,11 +66,16 @@ class Step:
     shift_y: float = 0.08          # lateral CoM shift towards the stance wheel in double support (m)
     apex: float = 0.05             # wheel clearance above max(lift-off, landing ground) (m)
     land_xy: tuple = None          # landing contact point (world xy); None = lift-off point
+    track: float = None            # lateral distance of the landing point from the stance wheel (m); None = land_xy as given (D-102)
     land_z: float = None           # ground at the landing point; None = lift-off ground
     v_fwd: float = 0.0             # forward CoM speed at lift-off and during the swing (m/s), see D-58
     com_end: tuple = None          # CoM xy at the end of the step (forward part used); None = new contact midpoint
     xy_window: tuple = None        # swing fractions of the horizontal motion; None = StepPlanner.xy_window (D-63)
     z_window: tuple = (0.4, 0.6)   # swing fractions at which the wheel has reached its apex / starts down (D-100)
+    level: bool = False            # after this step both wheels are on the same level: side by side again (D-102)
+    replan: bool = False           # swing: sideways CoM path from the measured state (uncontrollable on one wheel), not the plan (D-102)
+    z_lift: float = None           # m, CoM height above the lower wheel's ground reached before the lift-off; None = old target (D-102)
+    td: object = None              # sideways CoM state (e, de) predicted for, then frozen at, the touchdown (replan)
     hold_stance: bool = False      # from lift-off to the step's end, the stance wheel is held (w_hold) where it lifted off (D-66)
     stance_c: object = None        # stance wheel centre latched at lift-off (hold_stance)
     latch: dict = field(default_factory=dict)
@@ -126,6 +131,8 @@ class StepPlanner:
         # support where the last step landed. Without it the robot only holds zero speed, and drifts off a curb.
         self.pause_hold = False
         self.hold_xy = None
+        self.weights = None            # MPC weights of this maneuver (D-102)
+        self.creep = None              # (wheel, point): pause with this wheel's contact at the point, along the heading (D-102)
         self.open_end = False          # stay in the sequence after the last step (one wheel on a curb, D-59)
 
     # ---------------------------------------------------------------------------------------------
@@ -161,7 +168,7 @@ class StepPlanner:
             fa = self.anchor["fwd"]
             skew = np.clip(2.0 * float(np.dot(self.anchor["mid"] - S, fa)), -self.pos_hold_max, self.pos_hold_max)
             W_nom = W_nom + skew * fa
-        lat = dict(S=S, W=W, n=n, W_nom=W_nom, f=f, f0=float(np.dot(com0 - S, f)), e_a=e_a, e0=e0,
+        lat = dict(S=S, W=W, n=n, W_nom=W_nom, out=side * lat_axis, f=f, f0=float(np.dot(com0 - S, f)), e_a=e_a, e0=e0,
                    de0=-e0 * w * np.tanh(w * T / 2), e_min=e0 / np.cosh(w * T / 2),
                    lift=meas.centres[1 - st.stance].copy(), lift_ground=float(meas.ground[1 - st.stance]),
                    stance_ground=float(meas.ground[st.stance]))
@@ -172,7 +179,15 @@ class StepPlanner:
     def _landing(self, st, lat, t_now, meas):
         """Landing contact point (xy) and ground height; capture-point correction during the swing."""
         land_xy = np.asarray(st.land_xy, float) if st.land_xy is not None else lat["W_nom"].copy()
+        if st.track is not None:       # the stance width is a step variable: it sets how fast the robot falls sideways (D-102)
+            land_xy = land_xy + (st.track - float(np.dot(land_xy - lat["S"], lat["out"]))) * lat["out"]
         land_z = st.land_z if st.land_z is not None else lat["lift_ground"]
+        if st.latch and t_now < st.t_land:     # sideways state at touchdown: from the measured state once in the air
+            if t_now >= st.t_lift:
+                w = float(np.sqrt(9.81 / np.clip(meas.com[2] - lat["stance_ground"], 0.2, 0.5)))
+                e, de, tr = float(np.dot(meas.com[:2] - lat["S"], lat["n"])), float(np.dot(meas.vcom[:2], lat["n"])), st.t_land - t_now
+                st.now = (t_now, e, de, w)
+                st.td = (e * np.cosh(w * tr) + de / w * np.sinh(w * tr), e * w * np.sinh(w * tr) + de * np.cosh(w * tr))
         if self.k_cp > 0.0 and st.t_lift <= t_now < st.t_land:
             w = self.omega
             tr = st.t_land - t_now
@@ -240,11 +255,16 @@ class StepPlanner:
         elif ph == "swing":
             x = w * (tau - st.t_swing / 2)
             e, de = lat["e_min"] * np.cosh(x), lat["e_min"] * w * np.sinh(x)
+            if st.replan and st.td is not None:
+                tn, en, den, wn = st.now
+                x = max(wn * (st.t_lift + tau - tn), 0.0)
+                e, de = en * np.cosh(x) + den / wn * np.sinh(x), en * wn * np.sinh(x) + den * np.cosh(x)
             fw, dfw = hermite(f_up, st.v_fwd, f_mid, 0.0, T_f, tau)
         else:
             e_mid = float(np.dot(mid - S, n))
-            t_dec = min(2.0 * abs(e_mid - lat["e0"]) / max(abs(lat["de0"]), 1e-6), st.t_unshift)
-            e, de = hermite(lat["e0"], -lat["de0"], e_mid, 0.0, t_dec, tau) if tau < t_dec else (e_mid, 0.0)
+            e1, de1 = st.td if st.replan and st.td is not None else (lat["e0"], -lat["de0"])
+            t_dec = float(np.clip(2.0 * abs(e_mid - e1) / max(abs(de1), 1e-6), 0.15 if st.replan else 0.0, st.t_unshift))
+            e, de = hermite(e1, de1, e_mid, 0.0, t_dec, tau) if tau < t_dec else (e_mid, 0.0)
             fw, dfw = hermite(f_up, st.v_fwd, f_mid, 0.0, T_f, st.t_swing + tau)
         return S + e * n + fw * f, de * n + dfw * f
 
@@ -262,6 +282,7 @@ class StepPlanner:
         p_sw = np.tile(meas.centres.reshape(-1), (N1, 1))
         stance_hold = np.zeros((N1, 2))
         active = False
+        rising = np.zeros(2, bool)             # lifted wheel not yet due to come down: no touchdown can be accepted (D-102)
         for st in self.steps:
             if st.t1 <= t_now or st.t0 > t_now + self.N * self.dt:
                 continue
@@ -270,6 +291,7 @@ class StepPlanner:
                 lat["lift"] = meas.centres[1 - st.stance].copy()
             land_xy, land_z = self._landing(st, lat, t_now, meas)
             sw = 1 - st.stance
+            rising[sw] |= st.t_lift <= t_now < st.t_lift + st.z_window[1] * st.t_swing
             for k in range(N1):
                 tk = t_now + k * self.dt
                 if t_now < st.t_land <= tk:
@@ -298,11 +320,26 @@ class StepPlanner:
                 # A speed towards the hold point, not a CoM target: with a CoM target (g_com) the terminal
                 # capture-point condition no longer keeps the wheels under the CoM, and the robot spins.
                 f_ = np.array([np.cos(meas.yaw), np.sin(meas.yaw)])
-                v_hold = np.clip(1.5 * np.dot(self.hold_xy - meas.com[:2], f_), -0.25, 0.25)
+                err = self.hold_xy - meas.com[:2]
+                if self.creep is not None:          # roll the rear wheel up to the curb: a shorter swing (D-102)
+                    err = self.creep[1] - meas.contacts[self.creep[0], :2]
+                v_hold = np.clip(1.5 * np.dot(err, f_), -0.25, 0.25)
                 for k in range(N1):
                     if c[k].min() > 0.5 and g_com[k] == 0.0:
                         com_v[k], active = v_hold * f_, True
         com_z = (c * zg).sum(1) / np.maximum(c.sum(1), 1.0) + self.height
+        for st in self.steps:                  # rise before the lift-off, then no jump of the height target (D-102)
+            if st.z_lift is None or not st.latch:
+                continue
+            lo, hi = min(st.latch["lift_ground"], st.latch["stance_ground"]), st.latch["stance_ground"]
+            z0, z1 = 0.5 * (st.latch["lift_ground"] + hi) + self.height, min(lo + st.z_lift, hi + self.height)
+            z2 = 0.5 * (hi + (st.land_z if st.land_z is not None else lo)) + self.height
+            for k in range(N1):
+                tk = t_now + k * self.dt
+                if st.t0 <= tk < st.t_lift:
+                    com_z[k] = z0 + (z1 - z0) * smooth((tk - st.t0) / (0.7 * st.t_shift))
+                elif st.t_lift <= tk < st.t1:
+                    com_z[k] = z1 + (z2 - z1) * smooth((tk - st.t_land) / (0.6 * st.t_unshift))
         # Heading reference: the reference generator restarts it from the measured yaw at every solve
         # (so w_theta has no effect); during a step sequence it is held at the heading of its start,
         # so a yaw drift of a step is corrected (D-42).
@@ -317,8 +354,10 @@ class StepPlanner:
         theta = np.full(N1, self.heading) if in_sequence else None
         hold = np.maximum(self._split_hold(t_now, meas, c, p_sw, g_com, com_xy, com_v, t_end), stance_hold)
         active = active or bool(hold.any())
+        level = np.array([float(any(st.level and t_now + k * self.dt >= st.t_land for st in self.steps)) for k in range(N1)])
         return dict(c=c, zg=zg, g_com=g_com, com_xy=com_xy, com_vxy=com_v if active else None, hold=hold,
-                    p_swing=p_sw, com_z=com_z, theta=theta, step_mode=mode * float(self.step_mode))
+                    p_swing=p_sw, com_z=com_z, theta=theta, rising=rising, step_mode=mode * float(self.step_mode),
+                    weights=self.weights, level=level)
 
 
     def _split_hold(self, t_now, meas, c, p_sw, g_com, com_xy, com_v, t_end):
