@@ -75,6 +75,7 @@ class Step:
     level: bool = False            # after this step both wheels are on the same level: side by side again (D-102)
     replan: bool = False           # swing: sideways CoM path from the measured state (uncontrollable on one wheel), not the plan (D-102)
     z_lift: float = None           # m, CoM height above the lower wheel's ground reached before the lift-off; None = old target (D-102)
+    z_stance: float = None         # m, cap of that height above the stance wheel's ground; None = StepPlanner.height (D-103)
     td: object = None              # sideways CoM state (e, de) predicted for, then frozen at, the touchdown (replan)
     hold_stance: bool = False      # from lift-off to the step's end, the stance wheel is held (w_hold) where it lifted off (D-66)
     stance_c: object = None        # stance wheel centre latched at lift-off (hold_stance)
@@ -332,7 +333,7 @@ class StepPlanner:
             if st.z_lift is None or not st.latch:
                 continue
             lo, hi = min(st.latch["lift_ground"], st.latch["stance_ground"]), st.latch["stance_ground"]
-            z0, z1 = 0.5 * (st.latch["lift_ground"] + hi) + self.height, min(lo + st.z_lift, hi + self.height)
+            z0, z1 = 0.5 * (st.latch["lift_ground"] + hi) + self.height, min(lo + st.z_lift, hi + (st.z_stance or self.height))
             z2 = 0.5 * (hi + (st.land_z if st.land_z is not None else lo)) + self.height
             for k in range(N1):
                 tk = t_now + k * self.dt

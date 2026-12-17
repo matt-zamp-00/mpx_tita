@@ -90,6 +90,7 @@ class CurbParams:
     replan: bool = True           # see tita_step.Step (D-102)
     rear_gap: float = 0.11         # m, rear wheel contact to curb face before the level-up, the robot rolls up to it; None = stays put
     z_lift: float = 0.40           # m, level-up: CoM height above the ground before the rear wheel lifts
+    z_stance: float = 0.35         # m, level-up: cap of that height above the curb; None = height, 0.32 (until D-103: too low at 5 cm)
     t_settle0: float = 0.6         # s, pause after that step: the robot rolls back to the stop distance
     hold_heading: bool = True     # after the climb: heading held until the next driving command
     xy_auto: bool = True          # both steps: forward motion starts earlier on a low curb, which the wheel clears sooner
@@ -182,7 +183,7 @@ class CurbClimber:
         mid = 0.5 * (self.edge[0] + self.edge[1])
         self._add(t + 0.05, 0, self.p.land2, v_fwd=self.p.v2, com_end=tuple(mid + self.p.end2 * self.fwd),
                   xy_window=self.p.xy_window2, t_swing=self.p.t_swing2 or self.p.t_swing, t_shift=self.p.t_shift2 or self.p.t_shift,
-                  shift_y=self.p.shift_y if self.p.shift_y2 is None else self.p.shift_y2, hold_stance=self.p.hold2, track=self.p.track2, z_lift=self.p.z_lift, level=True)
+                  shift_y=self.p.shift_y if self.p.shift_y2 is None else self.p.shift_y2, hold_stance=self.p.hold2, track=self.p.track2, z_lift=self.p.z_lift, z_stance=self.p.z_stance, level=True)
         self.phase = "step2"
         self.planner.creep = None
 
