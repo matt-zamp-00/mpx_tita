@@ -157,12 +157,12 @@ wb_terminal_lqr_scale = 1.0
 sensing = "estimated"
 sensor_params = {}          # overrides of tita_estimator.SensorParams (noise, bias, delay), e.g. {"acc_bias": 0.2}
 estimator_params = {}       # overrides of tita_estimator.EstimatorParams (filter noise, contact thresholds)
-# Where the jump onto a curb (F10) gets the curb from (D-97), with sensing = "estimated":
+# Where the curb maneuvers (jump F10, climb F8/F9) get the curb from, with sensing = "estimated":
+#   "tof": only the two simulated ToF sensors and the curb estimator (mpx/utils/tita_tof.py, D-97, D-105): nothing the
+#          real robot does not have. Curbs only: bars and blocks to jump over (D-68) still need the map
 #   "map": exact terrain around the robot (privileged stand-in, D-75); map_err = (m along the heading, m height)
-#          shifts the edge away from the robot and raises the curb, to measure what error the jump tolerates
-#   "tof": only the two simulated ToF sensors and the curb estimator (mpx/utils/tita_tof.py). Curbs only: obstacles
-#          to jump over and the curb climb F8/F9 still need the map
-terrain_source = "map"
+#          shifts the edge away from the robot and raises the curb, to measure what error the maneuvers tolerate
+terrain_source = "tof"
 map_err = (0.0, 0.0)
 tof_params = {}             # overrides of tita_tof.ToFParams
 curb_est_params = {}        # overrides of tita_tof.CurbEstParams

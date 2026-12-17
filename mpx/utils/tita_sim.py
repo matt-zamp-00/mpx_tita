@@ -64,7 +64,7 @@ class TitaSim:
         if self.terrain_source not in ("map", "tof"):
             raise ValueError(f"terrain_source must be 'map' or 'tof', not {self.terrain_source}")
         if self.terrain_source == "tof" and self.sensing != "estimated":
-            raise ValueError("terrain_source='tof' needs sensing='estimated'")
+            self.terrain_source = "map"           # the exact-state mode is for comparisons only (D-01)
 
     # ---- state ---------------------------------------------------------------------------------
     def reset(self, start="folded", qpos_offset=None):
@@ -255,13 +255,16 @@ class TitaSim:
         pk[:] = max(pk[0], leg), max(pk[1], wheel), pk[2] + ms * (leg > 15.0), pk[3] + ms * (wheel > 50.0)
 
     def _update_curb(self):
-        """ToF frames -> curb estimate, during the search and the run-up of F10 only (D-97)."""
+        """ToF frames -> curb estimate, during the search and the run-up of F10 (D-97) and the approach of F8 (D-105)."""
         d, b = self.est.d, self.est_ids.base
         R = d.xmat[b].reshape(3, 3)
         self.curb.pose(self.data.time, d.xpos[b], R)
         frame = self.tof.step(self.data, self.base)
         cl = self.tele.climber
-        if frame is not None and self.tele.mode == "jump_over" and cl is not None and cl.phase in ("search", "runup", "backup"):
+        if frame is None or cl is None:
+            return
+        if (self.tele.mode == "jump_over" and cl.phase in ("search", "runup", "backup")) or \
+                (self.tele.mode == "curb_up" and cl.phase in ("look", "approach") and cl.looking(self.measure())):
             self.curb.add(*frame, float(np.mean(self.est.ground)), float(np.arctan2(R[1, 0], R[0, 0])))
 
     def _safety_stop(self, R, dq):

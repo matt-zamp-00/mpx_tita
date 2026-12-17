@@ -98,6 +98,11 @@ class CurbParams:
     apex0: float = 0.03
     shift_y0: float = 0.08
     hold2: bool = False            # level-up step: hold the stance wheel where it lifted off (D-66)
+    look_time: float = 1.0         # s, with the ToF sensors: first look at the curb, standing still (D-105) ...
+    look_max: float = 4.0          # s, ... refused if no curb is found by then
+    see_min: float = 0.27          # m, wheels to edge: nearer than this the sensors do not see the edge, the last estimate is kept
+    h_range: tuple = (0.042, 0.165)  # m, ToF: other heights are refused; tested on 5-15 cm, false curbs on a flat floor read 3-4 cm (D-105)
+    edge_shift: float = 0.0        # m, ToF: the edge is taken this much farther than estimated
     weights: tuple = (("w_swing", 3e4),)   # MPC weights during the climb (1e5 otherwise), D-102
     split_hold: bool = False       # staggered stance: CoM over the stance wheel before the second lift-off (D-53, D-61)
 
@@ -133,10 +138,34 @@ class CurbClimber:
         self.planner.split_hold = bool(self.p.split_hold)
         self.planner.weights = dict(self.p.weights)
         self.phase, self.t_ok, self.v_int = "approach", 0.0, 0.0
+        self.curb, self.t_look = None, 0.0
+
+    def start_search(self, curb, t):
+        """With the ToF sensors (D-105): stand and look first. From the approach on, the curb comes from the estimator;
+        the last part, where the sensors do not see the edge, is driven on the wheel odometry."""
+        curb.reset()
+        self.curb, self.t_look, self.phase = curb, t, "look"
+
+    def looking(self, meas):
+        """New ToF frames are used while the edge can be in view."""
+        if self.phase == "look":
+            return True
+        return self.phase == "approach" and float(np.min(self.curb.edge_ahead(meas)[0])) > self.p.see_min
 
     def approach(self, t, meas, terrain, speed, com_h):
         """(vx, wz) bringing the robot square to the curb at p.stop; plans the first step when there."""
-        e = edge_ahead(terrain, meas, self.p)
+        if self.phase == "look":
+            if self.curb.ok and t - self.t_look >= self.p.look_time:
+                lo, hi = self.p.h_range
+                if not lo <= float(self.curb.best[2]) <= hi:
+                    self.phase = "no curb"
+                    return 0.0, 0.0
+                self.phase = "approach"
+            else:
+                if t - self.t_look > self.p.look_max:
+                    self.phase = "no curb"
+                return 0.0, 0.0
+        e = edge_ahead(terrain, meas, self.p) if self.curb is None else self.curb.edge_ahead(meas, self.p.edge_shift)
         if e is None:
             self.phase = "no curb"
             return 0.0, 0.0

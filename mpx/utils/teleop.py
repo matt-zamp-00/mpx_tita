@@ -290,6 +290,8 @@ class Teleop:
             c.stop()
             c.level_pose()
             self.climber = CurbClimber(self.wb["N"], self.wb["dt"], self.wb["r"], self.wb.get("curb_params"))
+            if self.wb.get("curb") is not None:                    # find the curb with the ToF sensors (D-105)
+                self.climber.start_search(self.wb["curb"], self.t)
             self._enter("curb_up")
         elif req == "jump_over" and self.mode == "walk" and self.wb is not None:      # D-67
             c.stop()
@@ -453,13 +455,13 @@ class Teleop:
             cl = self.climber
             self.h_ref = rate_limit(self.h_ref, cl.p.height, p.height_rate, self.dt)
             vx = wz = 0.0
-            if cl.phase == "approach":
+            if cl.phase in ("look", "approach"):
                 if round(self.t / self.dt) % 10 == 0:
                     self.v_app = cl.approach(self.t, self.wb["measure"](), self.wb["terrain"], speed, com_h)
                 vx, wz = getattr(self, "v_app", (0.0, 0.0))
                 if cl.phase == "no curb":
                     self._enter("walk")
-            if cl.phase != "approach":
+            if cl.phase not in ("look", "approach"):
                 self.planner = cl.planner if cl.phase != "no curb" else None
             cl.update(self.t)
             if cl.phase == "half" and m == "curb_up":

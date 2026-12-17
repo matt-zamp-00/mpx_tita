@@ -93,7 +93,9 @@ def main():
     jp.OPT.update(jump={}, step_w={}, sensor_seed=-1)
     with open(a.out, "w", newline="") as f:
         w = None
+        source = be.config.terrain_source
         for group in a.groups:
+            be.config.terrain_source = "map" if group == "over" else source      # bars and blocks need the map (D-105)
             for name, run in cases(group, wb):
                 ok = strict = 0
                 where = collections.Counter()

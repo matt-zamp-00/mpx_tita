@@ -308,6 +308,15 @@ class CurbEstimator:
         n = np.array([np.cos(a), np.sin(a)])
         return n, float(self.best[0] - self.p.edge_margin + n @ self.o)
 
+    def edge_ahead(self, meas, shift=0.0):
+        """As tita_maneuvers.edge_ahead, from the last accepted fit: distance from each wheel contact to the edge along
+        the heading, and the curb's height. shift (m): the edge is taken this much farther than estimated. The jump's
+        edge_margin is not used: the climb places the wheels, both signs of the error matter (D-105)."""
+        n, c = self.line()
+        fwd = np.array([np.cos(meas.yaw), np.sin(meas.yaw)])
+        d = (c + self.p.edge_margin + shift - meas.contacts[:, :2] @ n) / max(float(n @ fwd), 0.5)
+        return d, float(self.best[2])
+
     def terrain(self, xy):
         """Terrain height at xy, from the last accepted fit."""
         n, c = self.line()
