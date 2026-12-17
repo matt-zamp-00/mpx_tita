@@ -28,17 +28,20 @@ import numpy as np
 
 import baseline_eval as be
 import perturbations as P
+import speed_envelope as se
 
 SWEEP_SCENARIOS = ["stand", "vx_step", "turn", "arc"]
 
 
 STATE = "true"   # set from --state in main()
+MOTORS = "ideal"  # set from --motors in main()
 
 
 def run_and_print(mpc, model, scene, scenario, pert, label, seed=0):
     tic = time.perf_counter()
     # seed: sensor noise and solve delays with --state estimated (paired across controllers, D-70)
-    metrics, _ = be.run_episode(mpc, model, be.SCENARIOS[scenario], pert, state=STATE, seed=seed)
+    metrics, _ = be.run_episode(mpc, model, be.SCENARIOS[scenario], pert, state=STATE, seed=seed,
+                                passive_cb=se.motor_speed_limit(se.WHEEL_SPEED["urdf"]) if MOTORS == "urdf" else None)
     status = f"FELL at {metrics['fall_time_s']:.2f}s" if metrics["fell"] else "ok"
     print(f"[{scene:6s} {scenario:9s} {label:26s}] {status:14s} rmse_v {metrics['rmse_v_steady']:.3f} "
           f"rmse_w {metrics['rmse_w_steady']:.3f} tilt {metrics['max_tilt_deg']:5.1f}deg "
@@ -50,6 +53,7 @@ def load_model(scene):
     model = be.mujoco.MjModel.from_xml_path(
         os.path.join(be.repo_root, f"mpx/data/tita/scene_{scene}.xml"))
     model.opt.timestep = be.config.dt_sim
+    se.limit_torque(model, MOTORS)
     return model
 
 
@@ -142,6 +146,8 @@ def main():
                         help="config overrides, e.g. N=24 terminal_stability=dcm W_mpc.w_stab=1e6")
     parser.add_argument("--state", default="true", choices=be.STATE_SOURCES,
                         help="controller state: simulator truth (Phases 1-2) or nominal-model estimate (real robot)")
+    parser.add_argument("--motors", default="ideal", choices=["ideal", "urdf"],
+                        help="simulated motors: tita.xml (100 N m, no speed limit) or the limits of DDT's URDF (D-107)")
     parser.add_argument("--tag", default=None, help="default: baseline_<ranges> / baseline_hard")
     parser.add_argument("--out", default=os.path.join(be.dir_path, "results"))
     args = parser.parse_args()
@@ -159,8 +165,8 @@ def main():
     if args.scenarios is None:
         args.scenarios = SWEEP_SCENARIOS if args.mode == "sweep" else list(be.SCENARIOS)
 
-    global STATE
-    STATE = args.state
+    global STATE, MOTORS
+    STATE, MOTORS = args.state, args.motors
     overrides = be.apply_overrides(be.config, args.set)
     os.chdir(be.repo_root)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -168,7 +174,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     meta = dict(date=stamp, mode=args.mode, tag=args.tag, git=be.git_info(be.repo_root),
                 scenes=args.scenes, scenarios=args.scenarios, factors=args.factors,
-                seeds=args.seeds, base_seed=args.base_seed, overrides=overrides, state=args.state, bench=args.bench,
+                seeds=args.seeds, base_seed=args.base_seed, overrides=overrides, state=args.state, bench=args.bench, motors=args.motors,
                 sweep=P.SWEEP, ranges=args.ranges, random_ranges=P.RANGES[args.ranges],
                 nominal_perturbation=P.Perturbation().as_dict(),
                 jax_devices=[str(d) for d in be.jax.devices()])

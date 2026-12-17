@@ -224,7 +224,7 @@ def curb_metrics(model, wheel_ids, wheels):
                 wheels_x_max=float(x.min(axis=1).max()), wheels_x_min=float(x.max(axis=1).min()))
 
 
-def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
+def run_episode(mpc, model, scenario, pert=None, state="true", seed=0, passive_cb=None):
     """One episode; returns (metrics dict, trajectory dict). pert: perturbations.Perturbation of
     the simulated robot (None = nominal); the controller always keeps its nominal model.
     state: where the controller's state (CoM, CoM velocity, wheel poses) comes from:
@@ -285,6 +285,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
     if lookahead_cfg < 0:
         config.torque_lookahead_ms = -lookahead_cfg * 1e3 * latency * dt
 
+    mujoco.set_mjcb_passive(passive_cb)      # motor speed limits of the plant (D-107); set after every model is compiled
     log = {k: [] for k in ("t", "cmd", "v", "w", "com_h", "tilt", "tau", "power", "prof", "wheels")}
     # Shaped command profile of the MPC reference generator ([v, acc_v, omega, acc_omega],
     # MPCState.ref_rate): separates the lag of the reference shaping from the controller's
@@ -294,6 +295,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
     fell_at = None
     # Safety stop (D-94, D-96): recorded, not applied, so the episode itself is the same with and without it.
     safety, stop_at, stop_why, dq_leg_max = SafetyStop(config), None, "", 0.0
+    dq_wheel_max = over_leg_ms = over_wheel_ms = 0.0      # true speeds against 15 / 50 rad/s (D-107)
 
     for k in range(n_steps):
         t = k * dt
@@ -309,7 +311,11 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
         why = safety.check(sq.reshape(3, 3), sdq) if k > 0 else None
         if why and stop_at is None:
             stop_at, stop_why = t, why
-        dq_leg_max = max(dq_leg_max, float(np.abs(data.qvel[6:][LEGS]).max()))
+        dq_leg = float(np.abs(data.qvel[6:][LEGS]).max())
+        dq_wheel = float(np.abs(data.qvel[[9, 13]]).max())
+        dq_leg_max, dq_wheel_max = max(dq_leg_max, dq_leg), max(dq_wheel_max, dq_wheel)
+        over_leg_ms += 1e3 * dt * (dq_leg > 15.0)
+        over_wheel_ms += 1e3 * dt * (dq_wheel > 50.0)
         if estimated:
             if plan_pending is not None and k >= plan_pending[0]:
                 mpc_state = plan_pending[2].replace(t_plan=plan_pending[2].t_plan + (k - plan_pending[1]) * dt)
@@ -400,6 +406,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
             data.xfrc_applied[base_body_id] = pert.push_wrench(t, data.xmat[base_body_id])
         mujoco.mj_step(model, data)
 
+    mujoco.set_mjcb_passive(None)
     config.torque_lookahead_ms = lookahead_cfg
     traj = {k: np.asarray(v) for k, v in log.items()}
     t_arr, cmd_arr = traj["t"], traj["cmd"]
@@ -414,6 +421,7 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0):
     metrics = dict(
         fell=fell_at is not None,
         stop_t=stop_at if stop_at is not None else float("nan"), stop_why=stop_why, dq_leg_max=dq_leg_max,
+        dq_wheel_max=dq_wheel_max, over_leg_ms=over_leg_ms, over_wheel_ms=over_wheel_ms,
         fall_time_s=fell_at,
         sim_time_s=float(t_arr[-1]) if t_arr.size else 0.0,
         rmse_v=rmse(e_v), rmse_v_steady=rmse(e_v[steady]),
