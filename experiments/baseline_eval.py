@@ -50,6 +50,7 @@ from mpx.examples.mjx_tita import _gather_raw_state, _mpc_due, _reset_to_initial
 jax.config.update("jax_enable_x64", True)
 
 H0 = float(config.com_z_to_track)
+START_DEPTH = 3.6e-3      # m, just above the wheel penetration of the usual start on flat ground (3.5 mm)
 
 # ---------------------------------------------------------------------------------------------
 # Scenarios: piecewise-constant commands. Each segment is (t_start [s], vx [m/s], wz [rad/s],
@@ -224,7 +225,7 @@ def curb_metrics(model, wheel_ids, wheels):
                 wheels_x_max=float(x.min(axis=1).max()), wheels_x_min=float(x.max(axis=1).min()))
 
 
-def run_episode(mpc, model, scenario, pert=None, state="true", seed=0, passive_cb=None):
+def run_episode(mpc, model, scenario, pert=None, state="true", seed=0, passive_cb=None, lift_start=False):
     """One episode; returns (metrics dict, trajectory dict). pert: perturbations.Perturbation of
     the simulated robot (None = nominal); the controller always keeps its nominal model.
     state: where the controller's state (CoM, CoM velocity, wheel poses) comes from:
@@ -255,6 +256,12 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0, passive_c
     _reset_to_initial_state(model, data)
     if pert is not None:
         pert.apply_initial_state(model, data)
+    if lift_start:                 # on uneven ground a wheel could start up to 22 mm inside the ground (D-107)
+        mujoco.mj_forward(model, data)
+        depth = max([0.0] + [-data.contact[i].dist for i in range(data.ncon)])
+        if depth > START_DEPTH:
+            data.qpos[2] += depth - START_DEPTH
+            mujoco.mj_forward(model, data)
     latency = pert.latency_steps(dt) if pert is not None else 0
     pending = collections.deque()  # (physics step at which to apply, torques)
     # Drive-level PD (MIT mode), see D-87: only for the whole-body MPC's torque layer.
