@@ -59,7 +59,8 @@ height_reference = "measured"
 # speed_reference: forward-speed and yaw-rate references of the MPC. "measured" = start from the
 # measured v / omega at every solve (original; the reference follows a runaway); "command" = the
 # command profile only (second order, tau_v / tau_omega), continued between solves. Rejected: see D-18.
-# "yaw_command" = yaw rate from the command profile, forward speed from the measurement (D-112, under test).
+# "yaw_command" = yaw rate from the command profile, forward speed from the measurement (rejected in D-112: falls after
+# pushes with motor delay; the governor slope alpha_default was raised instead).
 speed_reference = "measured"
 
 # Named controller variants for the --set option of the eval scripts and the viewer:
@@ -225,7 +226,8 @@ a_prof_max = None     # m/s^2, acceleration bound of the speed profile ("wb" onl
 j_prof_max = None     # m/s^3, jerk bound of the same profile; None = off (original)
 v_wheel_cmd_max = None  # m/s, cap on the commanded rim speed of the faster wheel ("wb" only); None = off
 tau_v = 0.25          # s; a 1 m/s step peaks at 1/(e*tau) = 1.47 m/s^2
-alpha_default = 1.0   # rad/s^2
+alpha_default = 3.0   # rad/s^2: yaw-rate reference governor slope (1 until D-112: too little yaw feedback, the yaw
+                      # rate wandered with the estimation noise; see D-112 in docs/DECISIONS.md)
 tau_omega = 0.5       # s
 az_default = 1.0      # m/s^2, ramp of the vertical velocity reference
 com_z_to_track = 0.4
