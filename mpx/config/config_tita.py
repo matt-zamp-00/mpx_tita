@@ -59,6 +59,7 @@ height_reference = "measured"
 # speed_reference: forward-speed and yaw-rate references of the MPC. "measured" = start from the
 # measured v / omega at every solve (original; the reference follows a runaway); "command" = the
 # command profile only (second order, tau_v / tau_omega), continued between solves. Rejected: see D-18.
+# "yaw_command" = yaw rate from the command profile, forward speed from the measurement (D-112, under test).
 speed_reference = "measured"
 
 # Named controller variants for the --set option of the eval scripts and the viewer:
@@ -101,8 +102,9 @@ wb_kd = [2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0]          # N m s/rad
 wb_solver = "fast"          # "fast" = ip_solver_wb.py, real time; "generic" = ip_solver.py, same step (D-56)
 wb_cold_iterations = 30     # SQP iterations of the first solve after a reset
 # Offset-free MPC (D-35): disturbance moment about the base yaw axis (wheel scrub), estimated from
-# the yaw-rate prediction error. Provisional values.
-wb_dist_gain = 0.2          # observer gain L (fraction of the error corrected per solve)
+# the yaw-rate prediction error. Provisional values; gain lowered in D-110.
+wb_dist_gain = 0.05         # observer gain L (fraction of the error corrected per solve); 0.2 wound up with motor
+                            # delay and turned the robot (D-110 in docs/DECISIONS.md)
 wb_dist_inertia = 0.9       # kg m^2, yaw inertia of the robot (config.inertia zz 0.70 + legs/wheels, rounded)
 wb_dist_max = 10.0          # N m, |d| bound
 
@@ -114,6 +116,10 @@ wb_omega0 = "reference"
 # last stage's state while rolling (Scianca et al.; the reduced MPC's D-13). None = terminal cost only.
 # On by default since D-78 (benchmark v2: not worse in survival, comparable tracking).
 wb_terminal_constraint_eps = 0.005
+# Sideways the capture point may lie anywhere within this fraction of the half distance between the wheels (0.5 =
+# +-0.14 m); along the travel |.| <= eps as before. None = both directions |.| <= eps (D-78), which kept the robot
+# from turning while driving. See D-109 in docs/DECISIONS.md.
+wb_terminal_lateral = 0.5
 # When a maneuver schedule switches the rows of that constraint off, restart their slack and multiplier from the
 # values of an inactive row (D-93; default since D-95). False = the base frozen in D-92 (tag base-frozen-d92), in
 # which the values left from rolling destabilise the solver at the start of a jump.

@@ -113,7 +113,8 @@ class WholeBodyMPCWrapper:
         self.model.dq_soft = getattr(cfg, "wb_dq_soft", None)      # (rad/s, weight) or None: leg-joint speed penalty (D-98)
         # Capture-point stability constraint at the end of the horizon (D-78): None = terminal cost only.
         eps = getattr(cfg, "wb_terminal_constraint_eps", None)
-        self.term = None if eps is None else (N, float(eps))
+        lat = getattr(cfg, "wb_terminal_lateral", None)          # D-109
+        self.term = None if eps is None else ((N, float(eps)) if lat is None else (N, float(eps), float(lat)))
         self.n_ineq = wb.N_INEQ + (0 if self.term is None else wb.N_INEQ_TERM)
         self._inequality = partial(
             wb.inequality, self.model, float(cfg.mu_mpc), float(cfg.fz_min_mpc), float(cfg.fz_max_mpc),

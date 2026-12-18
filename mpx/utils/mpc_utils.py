@@ -304,6 +304,7 @@ def reference_generator_dfcip_online(
     # alpha_default, so a speed runaway drags the reference with it; "command" = the command profile
     # itself (second order towards the command, continued between solves through rate0), independent
     # of the measurement: the feedback acts only through the initial state of the prediction.
+    # "yaw_command" (D-112): the yaw rate as "command", the forward speed as "measured".
     # height_reference: "measured" (original) = the CoM height reference starts each solve from the
     # measured height and vertical velocity and returns to the command with a rate-limited P-law, so
     # while the CoM sinks the reference sinks with it over the horizon; "command" = the setpoint
@@ -390,6 +391,10 @@ def reference_generator_dfcip_online(
         omega_next = move_towards(omega, omega_prof_next, alpha_default * dt)
         if speed_reference == "command":
             v_next, omega_next = v_prof_next, omega_prof_next
+        elif speed_reference == "yaw_command":
+            # D-112: yaw rate from the command profile only; forward speed still restarts from the measurement
+            # (the reference-governor effect that D-18 kept for curb crossing concerns the forward speed).
+            omega_next = omega_prof_next
 
         vx_next = v_next * jnp.cos(theta)
         vy_next = v_next * jnp.sin(theta)

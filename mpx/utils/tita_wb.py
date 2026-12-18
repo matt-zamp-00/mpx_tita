@@ -223,11 +223,12 @@ def inequality(model, mu, fz_min, fz_max, tau_max, q_lo, q_hi, x, u, t, paramete
     lim = jnp.concatenate([qj - q_hi, q_lo - qj])
     rows.append(jnp.where(t == 0, -jnp.ones_like(lim), lim))  # x_0 is fixed: no constraint on it
     if term is not None:
-        rows.append(terminal_stability_rows(model, term[0], term[1], x, t, parameter, d))
+        rows.append(terminal_stability_rows(model, term[0], term[1], x, t, parameter, d,
+                                            term[2] if len(term) > 2 else None))
     return jnp.concatenate(rows)
 
 
-def terminal_stability_rows(model, N, eps, x, t, parameter, d):
+def terminal_stability_rows(model, N, eps, x, t, parameter, d, lateral=None):
     """Capture-point stability constraint of the whole-body MPC (D-78), 4 rows, the analogue of the
     reduced MPC's D-13. With e = p_com - c (CoM relative to the support point c, the midpoint of the
     wheels' contact points) the linear inverted pendulum obeys e'' = omega0^2 e - c''. If the support point
@@ -235,7 +236,16 @@ def terminal_stability_rows(model, N, eps, x, t, parameter, d):
     acceleration), the only bounded solution satisfies e + e'/omega0 = a / omega0^2, the stability
     condition of [scianca2020mpc]. Imposed as |e + e'/omega0 - a/omega0^2|_inf <= eps on the state of the
     last stage, x_{N-1}: a state-only row, which the last input cannot satisfy by itself (D-13).
-    Active only when the gate is 1 (rolling: both wheels on the ground at every stage, no maneuver)."""
+    Active only when the gate is 1 (rolling: both wheels on the ground at every stage, no maneuver).
+
+    lateral = None: the condition as above in both world directions (D-78). lateral = beta (D-109): split into the
+    direction of travel and the axle direction. Along the travel each wheel touches the ground in a point, and the
+    condition stays |.| <= eps. Along the axle the support is the segment between the two contact points, and the ZMP can
+    be anywhere on it (different normal forces on the wheels). A state is then balanced without moving the support if
+    its capture point lies on that segment (0-step capturability [koolen2012capturability]); beta < 1 keeps a margin
+    towards the outer wheel [klemm2020lqr: ZMP towards the centre of the support line]. Fixing the sideways capture point
+    at the midpoint (beta = 0) removes the ZMP as an input sideways: the robot then has to steer outwards first to lean
+    into a curve, as a bicycle [astrom2005bicycle], and the plan prefers not to turn (D-108, D-109)."""
     pterm = parameter[-TERM_P:]
     gate, a_tail, w0 = pterm[0], pterm[1:3], pterm[3]
     pcom, vcom, _ = model.com(x)
@@ -244,7 +254,16 @@ def terminal_stability_rows(model, N, eps, x, t, parameter, d):
     c_sup = 0.5 * (pts[0] + pts[1])
     vc_sup = 0.5 * (vw[0] + vw[1])
     h = (pcom[:2] - c_sup[:2]) + (vcom[:2] - vc_sup[:2]) / w0 - a_tail / w0 ** 2
-    rows = jnp.concatenate([h - eps, -h - eps])
+    if lateral is None:
+        rows = jnp.concatenate([h - eps, -h - eps])
+    else:
+        axle = pts[0][:2] - pts[1][:2]
+        half = 0.5 * jnp.sqrt(jnp.dot(axle, axle) + 1e-12)
+        u_lat = axle / (2.0 * half)
+        h_lat = jnp.dot(h, u_lat)
+        h_fwd = jnp.dot(h, jnp.array([-u_lat[1], u_lat[0]]))
+        b = lateral * half
+        rows = jnp.stack([h_fwd - eps, h_lat - b, -h_fwd - eps, -h_lat - b])
     return jnp.where((t == N - 1) & (gate > 0.5), rows, -jnp.ones(4))
 
 
