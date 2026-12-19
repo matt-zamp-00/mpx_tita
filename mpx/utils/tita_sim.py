@@ -229,10 +229,20 @@ class TitaSim:
             mpc_due = first or self.k % self.mpc_period == 0
             if mpc_due or self.k % cfg.wbc_period_steps == 0:
                 self._control(raw, out, first, mpc_due, pcom[2] - c_z)
+        tau_raw = np.array(self.tau, dtype=float)
         if kind != "pd":
             self.tau = air_wheel_guard(cfg, self.tau, v.qvel[6:], self.swing, self.stepping)
         self.tau = leg_speed_guard(cfg, self.tau, v.qvel[6:], self.tau_lim)
-        self.queue.append(self.drv if (self.drive_pd and self.drv is not None) else np.array(self.tau))
+        drv = self.drv if (self.drive_pd and self.drv is not None) else None
+        if drv is not None:
+            # D-114: with the PD in the drivers the speed guards (D-98, D-100) would be bypassed. A joint on which a
+            # guard acts this step gets the guarded torque as a pure torque command (gains 0), as without drive PD.
+            act = np.abs(np.asarray(self.tau, float) - tau_raw) > 1e-12
+            if act.any():
+                u_ff, q_des, dq_des, kp_d, kd_d = (np.array(x, dtype=float) for x in drv)
+                u_ff[act], kp_d[act], kd_d[act] = np.asarray(self.tau, float)[act], 0.0, 0.0
+                drv = (u_ff, q_des, dq_des, kp_d, kd_d)
+        self.queue.append(drv if drv is not None else np.array(self.tau))
         cmd = self.queue.pop(0) if len(self.queue) > self.latency else self.queue[0]
         # Joint state the drivers' PD sees: exact and current by default; drive_pd_delay_steps > 0 delays it (a
         # diagnostic of D-89: the in-loop PD sees the controller's 2 ms old reading).
@@ -303,6 +313,9 @@ class TitaSim:
             ground = np.array([[state[8], state[11]]])
             cfg.W_wb.clear()
             cfg.W_wb.update(self.base_weights)
+            wm = getattr(cfg, "wb_w_vxy_maneuver", None)
+            if wm is not None and self.tele.mode != "walk":
+                cfg.W_wb["w_vxy"] = float(wm)          # D-117: speed weight of the maneuvers; driving uses W_wb's
             self.ground_hint = None
             if planner is not None:
                 meas = self.measure()

@@ -29,6 +29,7 @@ import speed_envelope as se  # noqa: E402
 from mpx.utils import tita_sim as ts  # noqa: E402
 from mpx.utils.teleop import TeleopParams  # noqa: E402
 
+TRACES = None                             # folder for the time series (--traces), None = not saved
 T0, T0_DRIVING, HOLD = 2.0, 4.5, 7.0      # s; the step comes later when the robot first has to reach its speed
 FLOOR = dict(v=0.03, w=0.03, h=0.005, roll=0.5, pitch=0.5)      # m/s, rad/s, m, deg, deg
 
@@ -86,6 +87,9 @@ def run(wb, name, ch, v0, cmd, seed):
         if sim.tele.mode == "idle":
             break
     t, y, est, prof = map(np.asarray, (t, y, est, prof))
+    if TRACES:      # time series for the figures (D-115)
+        np.savez(os.path.join(TRACES, f"{name.replace(' ', '_').replace('/', '')}_s{seed}.npz"), t=t, y=y, est=est, prof=prof,
+                 y0=np.nan if y0 is None else y0, target=np.nan if target is None else target)
     stop = next((str(e[1]) for e in sim.tele.events if str(e[1]).startswith("safety")), "")
     fell = sim.tele.mode == "idle" or len(t) == 0 or t[-1] < HOLD - 0.1
     pk = sim.dq_peak
@@ -122,7 +126,12 @@ def main():
     p.add_argument("--cases", nargs="+", default=None, help="substrings of case names")
     p.add_argument("--set", nargs="+", default=["preset=wb_fast"])
     p.add_argument("--out", required=True)
+    p.add_argument("--traces", default=None, help="folder: save each run's time series as .npz")
     a = p.parse_args()
+    global TRACES
+    if a.traces:
+        os.makedirs(a.traces, exist_ok=True)
+        TRACES = a.traces
     be.config.h_min = 0.14
     print(be.apply_overrides(be.config, a.set), flush=True)
     wb = be.make_controller(be.config)

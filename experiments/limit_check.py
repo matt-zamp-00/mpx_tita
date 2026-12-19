@@ -84,6 +84,7 @@ def main():
     p.add_argument("--seeds", type=int, default=8)
     p.add_argument("--groups", nargs="+", default=["stand", "drive", "repeat", "jump", "over", "climb"])
     p.add_argument("--set", nargs="+", default=["preset=wb_fast"])
+    p.add_argument("--names", nargs="+", default=None, help="only these case names (e.g. 'curb 0.17'), to resume a stopped run")
     a = p.parse_args()
     be.config.h_min = 0.14
     be.apply_overrides(be.config, a.set)
@@ -97,6 +98,8 @@ def main():
         for group in a.groups:
             be.config.terrain_source = "map" if group == "over" else source      # bars and blocks need the map (D-105)
             for name, run in cases(group, wb):
+                if a.names and name not in a.names:
+                    continue
                 ok = strict = 0
                 where = collections.Counter()
                 for sd in range(a.seed0, a.seed0 + a.seeds):

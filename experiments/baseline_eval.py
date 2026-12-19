@@ -372,7 +372,13 @@ def run_episode(mpc, model, scenario, pert=None, state="true", seed=0, passive_c
                 mpc_state, u_ff, q_des, dq_des = mpc.whole_body_setpoints(mpc_state)
                 cmd_drv = (u_ff, q_des, dq_des, np.asarray(config.wb_kp, float), np.asarray(config.wb_kd, float))
                 tau_np = np.clip(u_ff + cmd_drv[3] * (q_des - q_ctrl[7:]) + cmd_drv[4] * (dq_des - v_ctrl[6:]),
-                                 -tau_lim, tau_lim)      # what the controller expects, for the log only
+                                 -tau_lim, tau_lim)      # what the controller expects
+                tau_g = leg_speed_guard(config, tau_np, v_ctrl[6:], tau_lim)
+                act = np.abs(tau_g - tau_np) > 1e-12     # D-114: a guarded joint gets a pure torque command
+                if act.any():
+                    u_g, kp_g, kd_g = np.array(u_ff, float), cmd_drv[3].copy(), cmd_drv[4].copy()
+                    u_g[act], kp_g[act], kd_g[act], tau_np = tau_g[act], 0.0, 0.0, tau_g
+                    cmd_drv = (u_g, q_des, dq_des, kp_g, kd_g)
                 pending.append((k + latency, cmd_drv))
             else:
                 mpc_state, tau, _, _, _, _ = mpc.whole_body_run(

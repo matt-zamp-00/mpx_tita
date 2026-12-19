@@ -87,7 +87,7 @@ PRESETS = {
 mpc_model = "dfcip"
 # Whole-body MPC ("wb" only). Cost weights (tita_wb.WB_WEIGHT_KEYS); D-33, D-36, tuned in D-37.
 W_wb = dict(
-    w_h=2e4, w_vz=1e1, w_vxy=3e2, w_omega=5e1, w_theta=0e0,
+    w_h=2e4, w_vz=1e1, w_vxy=1e2, w_omega=5e1, w_theta=0e0,   # w_vxy 3e2 -> 1e2 while driving: speed limit cycle, D-117
     w_rp=1e3, w_omega_rp=1e1,
     w_hiproll=1e2, w_posture=1e0, w_sym=1e2, w_dq=1e0,    # w_dq 0.1 -> 1: wheel rocking, D-36
     w_tau=1e-4, w_f=1e-6, w_fint=1e-2,
@@ -95,6 +95,10 @@ W_wb = dict(
     # Stepping (D-40): zero effect while rolling (gated by the contact schedule). Provisional.
     w_comxy=1e4, w_swing=1e5, w_hold=1e4,
 )
+# Speed weight during the maneuvers (any teleop mode other than "walk": jumps, climb, curb jump, stand-up). None = the
+# value of W_wb. D-117: while driving 100 removes a 3.6 Hz speed limit cycle, but the climb needs the stiffer 300, the
+# value every maneuver was tuned with. See D-117 in docs/DECISIONS.md.
+wb_w_vxy_maneuver = 3e2
 wb_contact_T = 0.1          # s, time constant of the contact-height correction in the rolling equality
 wb_joint_margin = 0.02      # rad, joint position limits of the MPC = model range shrunk by this
 wb_tau_max = [100.0] * 8    # N m, |tau| bound (tita.xml actuator ctrlrange / forcerange)
@@ -187,8 +191,10 @@ act_delay_steps = 0
 #   torque_lookahead_ms: the torque layer reads the plan this much ahead (the known actuation latency), so the
 #                        command describes the time at which it acts. Negative: that fraction of the simulated
 #                        actuation latency (-1 = all of it), i.e. a latency measured on the robot.
-drive_pd = False
-torque_lookahead_ms = 0.0
+# Both on since D-114 (docs/DECISIONS.md): drive PD with half the latency of look-ahead. On the robot: pvt_ctrl true and
+# torque_lookahead_ms = half of the measured actuation latency.
+drive_pd = True             # D-114
+torque_lookahead_ms = -0.5  # D-114: half the simulated actuation latency
 drive_pd_delay_steps = 0     # diagnostic only (D-89): physics steps of delay of the joint state the drivers' PD sees
 
 PRESETS["wb"] = ["mpc_model=wb", "mpc_solver=ip", "height_reference=command",
